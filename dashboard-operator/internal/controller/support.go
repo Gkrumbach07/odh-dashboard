@@ -87,6 +87,8 @@ func computeKustomizeVariables(dashboard *v1alpha1.Dashboard, platform cluster.P
 	return params
 }
 
+// validateOCIBaseImage checks that a non-empty image is a registry-qualified
+// reference. An empty image is valid and means the default is used.
 func validateOCIBaseImage(image string) error {
 	if image == "" {
 		return nil

@@ -24,7 +24,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           VARIANT: ${{ matrix.variant }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           export CODERABBIT_INSTALL_DIR="${RUNNER_TEMP}/coderabbit-bin" CI=true
           export PATH="${CODERABBIT_INSTALL_DIR}:${PATH}"
           curl -fsSL https://cli.coderabbit.ai/install.sh -o "${RUNNER_TEMP}/install.sh"
@@ -41,8 +41,7 @@ jobs:
           echo "variant=${VARIANT} args: ${args[*]}"
           start=$(date +%s)
           timeout 20m "${bin}" review --agent --deep --remote "${REPO}" "${args[@]}" \
-            --api-key "${CODERABBIT_API_KEY}" > raw.ndjson 2> err.txt
-          code=$?
+            --api-key "${CODERABBIT_API_KEY}" > raw.ndjson 2> err.txt && code=0 || code=$?
           echo "exit=${code} seconds=$(( $(date +%s) - start ))"
           echo "--- event types"
           jq -rs 'group_by(.type) | map("\(.[0].type)=\(length)") | join(" ")' raw.ndjson || head -c 2000 raw.ndjson

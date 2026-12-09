@@ -39,6 +39,9 @@ host_files:
   # Findings from the host adapters (CodeRabbit), each with a ref, for the
   # host-findings persona to hand to the review. Absent when no adapter
   # returned a finding.
+  - src: .run/prior-findings.json
+    dest: /sandbox/workspace/odh-review/prior-findings.json
+    optional: true
   - src: .run/host-findings.json
     dest: /sandbox/workspace/odh-review/host-findings.json
     optional: true

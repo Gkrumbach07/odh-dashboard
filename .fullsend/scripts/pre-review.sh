@@ -458,6 +458,11 @@ run_host_adapters() {
   fi
 
   run_pre_review_adapters || exit 1
+  # rr-exp arm M: re-review memory. Fails open.
+  (
+    export REPO PR_NUMBER PR_HEAD_SHA
+    GH_TOKEN="${REVIEW_TOKEN}" python3 "${_SCRIPT_DIR}/review-memory.py"
+  ) || echo "::warning::review-memory step failed; continuing without memory"
   aggregate_cli_adapters || exit 1
 
   if [[ -n "${image_pid}" ]]; then

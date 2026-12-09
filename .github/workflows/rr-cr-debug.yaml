@@ -1,0 +1,56 @@
+name: rr-cr-debug
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+jobs:
+  cr:
+    if: startsWith(github.event.pull_request.head.ref, 'rr-exp/crdebug/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [prod, base-main, head-ref, base-commit, base-commit-only]
+    steps:
+      - name: Run CodeRabbit CLI variant
+        env:
+          CODERABBIT_API_KEY: ${{ secrets.CODERABBIT_API_KEY }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -uo pipefail
+          export CODERABBIT_INSTALL_DIR="${RUNNER_TEMP}/coderabbit-bin" CI=true
+          export PATH="${CODERABBIT_INSTALL_DIR}:${PATH}"
+          curl -fsSL https://cli.coderabbit.ai/install.sh -o "${RUNNER_TEMP}/install.sh"
+          bash "${RUNNER_TEMP}/install.sh" >/dev/null 2>&1
+          bin="${CODERABBIT_INSTALL_DIR}/coderabbit"
+          "${bin}" --version | head -n 1
+          case "${VARIANT}" in
+            prod)             args=(--base "${BASE_REF}" --source-branch "${HEAD_SHA}") ;;
+            base-main)        args=(--base main --source-branch "${HEAD_SHA}") ;;
+            head-ref)         args=(--base "${BASE_REF}" --source-branch "${HEAD_REF}") ;;
+            base-commit)      args=(--base "${BASE_REF}" --base-commit "${BASE_SHA}" --source-branch "${HEAD_SHA}") ;;
+            base-commit-only) args=(--base-commit "${BASE_SHA}" --source-branch "${HEAD_SHA}") ;;
+          esac
+          echo "variant=${VARIANT} args: ${args[*]}"
+          start=$(date +%s)
+          timeout 20m "${bin}" review --agent --deep --remote "${REPO}" "${args[@]}" \
+            --api-key "${CODERABBIT_API_KEY}" > raw.ndjson 2> err.txt
+          code=$?
+          echo "exit=${code} seconds=$(( $(date +%s) - start ))"
+          echo "--- event types"
+          jq -rs 'group_by(.type) | map("\(.[0].type)=\(length)") | join(" ")' raw.ndjson || head -c 2000 raw.ndjson
+          echo "--- error and complete events"
+          jq -c 'select(.type == "error" or .type == "complete")' raw.ndjson | cut -c1-1500
+          echo "--- review_context"
+          jq -c 'select(.type == "review_context")' raw.ndjson | cut -c1-1500
+          echo "--- findings"
+          jq -r 'select(.type == "finding") | "\(.severity) \(.fileName):\(.startLine // .lineNumber // "") \((.title // .comment // .codegenInstructions // "") | .[0:110])"' raw.ndjson
+          echo "--- stderr tail"
+          tail -n 15 err.txt

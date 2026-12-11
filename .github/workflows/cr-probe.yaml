@@ -10,9 +10,10 @@ jobs:
     timeout-minutes: 60
     env:
       REPO: opendatahub-io/odh-dashboard
-      # upstream PR #11064: previous push and current head; last push touched one file
-      PRIOR: 97c0599358ec196a1c04e624dc0ed8dffc8dd986
-      HEAD_SHA: 35d263325331e96f9774a120150e564398f0a11f
+      # upstream PR #10917: P1..P2 touched only maas.ts and testMaaSPortalOpenShift.cy.ts;
+      # a full review of P2 found ~20 findings across many files in the local probe
+      PRIOR: 92cff726be20acf0da08da114e2befed16ed9da1
+      HEAD_SHA: 2239a4c818de6bc0ad5f7f0e4e6777f7800c2101
     steps:
       - name: Install CLI
         run: |
@@ -27,8 +28,6 @@ jobs:
           set -u
           mkdir -p "$RUNNER_TEMP/w" out && cd "$RUNNER_TEMP/w"   # remote mode runs outside any checkout
           umask 077; printf '%s' "$CODERABBIT_API_KEY" > "$RUNNER_TEMP/k"
-          echo "### installed repos for this key"
-          coderabbit api --api-key-file "$RUNNER_TEMP/k" repositories list 2>&1 | jq -r '..|objects|select(has("name") or has("fullName"))|(.fullName // .name)' 2>/dev/null | head -40
           summarize() { echo "== $1: exit $2"
             jq -s -c '[.[]|.type]|group_by(.)|map({(.[0]):length})|add' "$GITHUB_WORKSPACE/out/$1.jsonl" 2>/dev/null
             echo "-- reviewed files:"; jq -s -r '.[]|..|objects|(.reviewedFiles // empty)|.[]|tostring' "$GITHUB_WORKSPACE/out/$1.jsonl" 2>/dev/null | sort -u | head -30
@@ -38,8 +37,8 @@ jobs:
           run() { name=$1; shift
             timeout 20m coderabbit review --agent --deep --remote "$REPO" "$@" --api-key "$CODERABBIT_API_KEY" > "$GITHUB_WORKSPACE/out/$name.jsonl" 2> "$GITHUB_WORKSPACE/out/$name.err"; rc=$?
             summarize "$name" "$rc"; }
-          run A-base-prior-sha --base "$PRIOR" --source-branch "$HEAD_SHA"
-          run B-base-main --base main --source-branch "$HEAD_SHA"
+          run C-base-prior-sha --base "$PRIOR" --source-branch "$HEAD_SHA"
+          run D-base-main --base main --source-branch "$HEAD_SHA"
           rm -f "$RUNNER_TEMP/k" "$GITHUB_WORKSPACE"/out/*.err
       - if: always()
         uses: actions/upload-artifact@v4

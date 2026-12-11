@@ -30,8 +30,7 @@ const makeHostApi = (services: Pick<HostApiServices, 'createProject'>): HostApiS
   },
 });
 
-const renderPage = (services: Pick<HostApiServices, 'createProject'> = {}) => {
-  const hostApi = makeHostApi(services);
+const renderPage = (services?: Pick<HostApiServices, 'createProject'>) => {
   const coreApi: HostApiCoreServices = {
     dashboardNamespace: 'dashboard',
     checkAccess,
@@ -47,9 +46,13 @@ const renderPage = (services: Pick<HostApiServices, 'createProject'> = {}) => {
     <MemoryRouter>
       <TrackingProvider>
         <HostApiCoreContext.Provider value={coreApi}>
-          <HostApiContext.Provider value={hostApi}>
+          {services ? (
+            <HostApiContext.Provider value={makeHostApi(services)}>
+              <NoProjectsPage />
+            </HostApiContext.Provider>
+          ) : (
             <NoProjectsPage />
-          </HostApiContext.Provider>
+          )}
         </HostApiCoreContext.Provider>
       </TrackingProvider>
     </MemoryRouter>,
@@ -62,7 +65,7 @@ describe('NoProjectsPage', () => {
     checkAccess.mockResolvedValue(true);
   });
 
-  it('should guide users to an existing namespace when project creation is disabled', async () => {
+  it('should show namespace guidance and skip the review with the default host context', async () => {
     renderPage();
 
     expect(

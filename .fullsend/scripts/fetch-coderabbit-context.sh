@@ -234,14 +234,35 @@ run_producer() {
   # through a fork-controlled .coderabbit.yaml / .coderabbit.config.ts (CWE-829).
   # --deep uses the GitHub PR review capability policy (CLI 0.8+). Residual gap:
   # this run is not PR-attached, so PR description/discussion context is absent.
+  # TEST ONLY (fork experiment): the fork is not installed for the CodeRabbit
+  # org key, so remote mode cannot read it. Review a local checkout instead:
+  # the whole PR against the base branch, or, with a scope base, only the
+  # commits after it. The PR's own CodeRabbit config files are removed.
+  local work range_args
+  work="$(mktemp -d)"
+  if ! { git -C "${work}" init -q \
+         && git -C "${work}" fetch -q --filter=blob:none "https://github.com/${repo_slug}.git" \
+              "${head_sha}" "+refs/heads/${base_ref}:refs/heads/${base_ref}" \
+         && git -C "${work}" -c advice.detachedHead=false checkout -q "${head_sha}"; } > "${err}" 2>&1; then
+    echo "CodeRabbit: local checkout failed" >&2
+    tail -n 5 "${err}" >&2 || true
+    rm -rf "${work}"
+    write_envelope "error" "checkout-failed"
+    return 0
+  fi
+  rm -f "${work}/.coderabbit.yaml" "${work}/.coderabbit.yml" "${work}/.coderabbit.config.ts"
+  if [[ -n "${scope_base:-}" ]]; then
+    range_args=(--base-commit "${scope_base}")
+  else
+    range_args=(--base "${base_ref}")
+  fi
+  echo "CodeRabbit (local checkout): ${range_args[*]}"
   set +e
-  timeout 20m "${coderabbit_bin}" review --agent --deep \
-    --remote "${repo_slug}" \
-    --base "${base_ref}" \
-    --source-branch "${head_sha}" \
-    --api-key "${api_key}" > "${raw}" 2>"${err}"
+  (cd "${work}" && timeout 20m "${coderabbit_bin}" review --agent --deep "${range_args[@]}" \
+    --api-key "${api_key}") > "${raw}" 2>"${err}"
   exit_code=$?
   set -e
+  rm -rf "${work}"
 
   summarize_stream "${raw}"
   if [[ "${exit_code}" -ne 0 ]]; then

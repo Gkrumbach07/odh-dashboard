@@ -39,7 +39,8 @@ agents:
       model: openai/gpt-6.1-sol
       subagents:
           # Stock personas.
-          challenger: opus
+          # rr-exp2: the fork cannot reach Vertex, so the challenger runs on OpenAI here.
+          challenger: openai/gpt-6.1-sol
           correctness: openai/gpt-6.1-sol
           cross-repo-contracts: openai/gpt-6.1-sol
           docs-currency: openai/gpt-6-luna

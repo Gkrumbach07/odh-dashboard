@@ -10,10 +10,10 @@ jobs:
     timeout-minutes: 60
     env:
       REPO: opendatahub-io/odh-dashboard
-      # upstream PR #10917: P1..P2 touched only maas.ts and testMaaSPortalOpenShift.cy.ts;
-      # a full review of P2 found ~20 findings across many files in the local probe
-      PRIOR: 92cff726be20acf0da08da114e2befed16ed9da1
-      HEAD_SHA: 2239a4c818de6bc0ad5f7f0e4e6777f7800c2101
+      # upstream PR #10917 last push c5d3890 -> 26ef2e7: 7 files incl. cypress.config.ts and
+      # scripts/README.md, which a full review flags; a scoped review should flag only these 7
+      PRIOR: c5d3890f7eeaca222ef0e58445c4ed4ee0b4eab0
+      HEAD_SHA: 26ef2e78385d8608e0275aaa8fd5c4af3e00430b
     steps:
       - name: Install CLI
         run: |
@@ -37,8 +37,7 @@ jobs:
           run() { name=$1; shift
             timeout 20m coderabbit review --agent --deep --remote "$REPO" "$@" --api-key "$CODERABBIT_API_KEY" > "$GITHUB_WORKSPACE/out/$name.jsonl" 2> "$GITHUB_WORKSPACE/out/$name.err"; rc=$?
             summarize "$name" "$rc"; }
-          run C-base-prior-sha --base "$PRIOR" --source-branch "$HEAD_SHA"
-          run D-base-main --base main --source-branch "$HEAD_SHA"
+          run E-scoped-last-push --base "$PRIOR" --source-branch "$HEAD_SHA"
           rm -f "$RUNNER_TEMP/k" "$GITHUB_WORKSPACE"/out/*.err
       - if: always()
         uses: actions/upload-artifact@v4

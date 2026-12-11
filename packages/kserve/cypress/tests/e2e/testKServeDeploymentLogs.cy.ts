@@ -1,43 +1,49 @@
-import { deploymentDiagnostics as serving } from '@odh-dashboard/cypress/cypress/pages/modelServing/deploymentDiagnostics';
-import { applyOpenShiftYaml } from '@odh-dashboard/cypress/cypress/utils/oc_commands/baseCommands';
+import { deploymentStatusModal as serving } from '@odh-dashboard/cypress/cypress/pages/modelServing/deploymentStatusModal';
 import {
-  createDiagnosticsProject,
-  deleteDiagnosticDeployment,
-  readDiagnosticLogs,
-  triggerDiagnosticLog,
-  waitForDiagnosticPod,
-} from '@odh-dashboard/cypress/cypress/utils/oc_commands/servingDiagnostics';
+  applyOpenShiftYaml,
+  ensureAdminOcSession,
+} from '@odh-dashboard/cypress/cypress/utils/oc_commands/baseCommands';
+import { createOpenShiftProject } from '@odh-dashboard/cypress/cypress/utils/oc_commands/project';
+import {
+  deleteTestDeploymentAndProject,
+  readServingPodLogs,
+  emitTestLogLine,
+  waitForServingPod,
+} from '@odh-dashboard/cypress/cypress/utils/oc_commands/servingTestResources';
 
-const model = 'diagnostics-logs';
+const model = 'e2e-logs';
 const markers = {
-  init: 'diagnostics-init',
-  current: 'diagnostics-current',
-  previous: 'diagnostics-previous',
+  init: 'e2e-init',
+  current: 'e2e-current',
+  previous: 'e2e-previous',
 };
 
 describe('Standard KServe deployment Logs', () => {
   const project = `cy-serving-logs-${globalThis.crypto.randomUUID().slice(0, 12)}`;
 
   before(() => {
-    createDiagnosticsProject(project);
-    cy.fixture('e2e/servingDiagnostics/kserveLogs.yaml', 'utf8').then((manifest: string) =>
+    ensureAdminOcSession();
+    createOpenShiftProject(project);
+    cy.fixture('e2e/deploymentStatusModal/kserveLogs.yaml', 'utf8').then((manifest: string) =>
       applyOpenShiftYaml(manifest, project).its('exitCode').should('eq', 0),
     );
   });
 
   after(() => {
-    deleteDiagnosticDeployment(project, 'inferenceservice', model);
+    deleteTestDeploymentAndProject(project, 'inferenceservice', model);
   });
 
   it(
     'inspects container instances and refreshes and downloads the displayed snapshot',
-    { tags: ['@Dashboard', '@ModelServing', '@ModelServingCI', '@KServeCI'] },
+    {
+      tags: ['@Smoke', '@SmokeSet3', '@Dashboard', '@ModelServing', '@ModelServingCI', '@KServeCI'],
+    },
     () => {
       // The same Pod keeps any output emitted by a previous attempt.
-      const freshMarker = `diagnostics-fresh-${globalThis.crypto.randomUUID().slice(0, 8)}`;
+      const freshMarker = `e2e-fresh-${globalThis.crypto.randomUUID().slice(0, 8)}`;
       const selector = `serving.kserve.io/inferenceservice=${model}`;
-      waitForDiagnosticPod(project, selector, 1).then((pod) => {
-        readDiagnosticLogs(project, pod, true).should('contain', markers.previous);
+      waitForServingPod(project, selector, 1).then((pod) => {
+        readServingPodLogs(project, pod, true).should('contain', markers.previous);
         cy.on('window:before:load', (win) => Object.assign(win, { POLL_INTERVAL: 2000 }));
         cy.step('Inspect Current, Previous, and init container logs');
         serving.visitProjectModelServing(project);
@@ -48,7 +54,7 @@ describe('Standard KServe deployment Logs', () => {
         serving.findDeploymentLogOption('previous').click();
         serving.findDeploymentLogPane().should('contain.text', markers.previous);
         serving.findDeploymentLogContainer().click();
-        serving.findDeploymentLogOption('diagnostics-init').click();
+        serving.findDeploymentLogOption('e2e-init').click();
         serving.findDeploymentLogInstance().should('contain.text', 'Current');
         serving.findDeploymentLogPane().should('contain.text', markers.init);
         serving.findDeploymentLogContainer().click();
@@ -59,7 +65,7 @@ describe('Standard KServe deployment Logs', () => {
           .and('not.contain.text', markers.previous);
 
         cy.step('Keep the old snapshot until manual Refresh applies new output');
-        triggerDiagnosticLog(project, pod, freshMarker);
+        emitTestLogLine(project, pod, freshMarker);
         serving.findDeploymentLogRefreshCue().should('be.visible');
         serving
           .findDeploymentLogPane()
@@ -67,8 +73,8 @@ describe('Standard KServe deployment Logs', () => {
           .and('not.contain.text', freshMarker);
         serving.findDeploymentLogRefresh().click();
         serving.findDeploymentLogPane().should('contain.text', freshMarker);
-        waitForDiagnosticPod(project, selector, 1).its('uid').should('eq', pod.uid);
-        readDiagnosticLogs(project, pod).should('contain', freshMarker);
+        waitForServingPod(project, selector, 1).its('uid').should('eq', pod.uid);
+        readServingPodLogs(project, pod).should('contain', freshMarker);
 
         cy.step('Read the actual downloaded Current snapshot');
         let filename: string | undefined;

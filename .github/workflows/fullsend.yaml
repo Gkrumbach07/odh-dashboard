@@ -73,7 +73,7 @@ jobs:
       issues: write
       packages: read
       pull-requests: write
-    uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@c34159a7bda2872758778b456b6fb9b9e211bd62  # v0.58.0
+    uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@e52203228ec2d34aa58ca3b2a60727a29f74e981  # v0.59.0
     with:
       event_action: ${{ github.event.action }}
       mint_url: ${{ vars.FULLSEND_MINT_URL }}
@@ -91,7 +91,8 @@ jobs:
       FULLSEND_JIRA_EMAIL: ${{ secrets.FULLSEND_JIRA_EMAIL }}
       FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}
       FULLSEND_JIRA_CLIENT_SECRET: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}
-      FULLSEND_GITHUB_RUNNER_SECRETS: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
+      # rr-exp2: the fork keeps the adapter keys as separate secrets
+      FULLSEND_GITHUB_RUNNER_SECRETS: ${{ format('{{"CODERABBIT_API_KEY":{0},"JIRA_URL":{1},"JIRA_USERNAME":{2},"JIRA_API_TOKEN":{3}}}', toJSON(secrets.CODERABBIT_API_KEY), toJSON(secrets.JIRA_URL), toJSON(secrets.JIRA_USERNAME), toJSON(secrets.JIRA_API_TOKEN)) }}
 
   stop-fix:
     # Job-level if: is intentionally coarse — it only screens for the

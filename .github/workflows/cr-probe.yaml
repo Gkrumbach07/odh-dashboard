@@ -7,52 +7,43 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
-      BASE_SHA: 96a7ebb7288edf30b46893925ebd8231cd1b2fcc
-      P1: 92cff726
-      P2: 2239a4c8
+      REPO: opendatahub-io/odh-dashboard
+      # upstream PR #11064: previous push and current head; last push touched one file
+      PRIOR: 97c0599358ec196a1c04e624dc0ed8dffc8dd986
+      HEAD_SHA: 35d263325331e96f9774a120150e564398f0a11f
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       - name: Install CLI
         run: |
-          export CODERABBIT_INSTALL_DIR="$RUNNER_TEMP/cr" CI=true PATH="$RUNNER_TEMP/cr:$PATH"
+          export CODERABBIT_INSTALL_DIR="$RUNNER_TEMP/cr" CI=true
           curl -fsSL https://cli.coderabbit.ai/install.sh | sh
           echo "$RUNNER_TEMP/cr" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/cr/coderabbit" --version
-      - name: Probe
+      - name: Remote scoping probe
         env:
           CODERABBIT_API_KEY: ${{ secrets.CODERABBIT_API_KEY }}
         run: |
-          set -uo pipefail
-          mkdir -p out
-          git config --global user.email probe@example.com; git config --global user.name probe
-          git branch -f probe-base "$BASE_SHA"
-          snap() { find "$HOME" -xdev -type f -newer out/.t 2>/dev/null | grep -v -E '/(\.cache/ms-playwright|\.npm|go|work)/' | sed "s|$HOME|~|" | sort; }
-          summarize() { echo "== $1: exit $2"; jq -s -c '[.[]|.type]|group_by(.)|map({(.[0]):length})|add' "out/$1.jsonl" 2>/dev/null
-            jq -s -r '.[]|select(.type=="finding")|[.severity, .fileName // .file // .path, (.codegenInstructions // .comment // .title // "" | tostring | .[0:90])]|@tsv' "out/$1.jsonl" 2>/dev/null | head -40
-            jq -s -c '.[]|select(.type=="complete" or .type=="error" or .type=="status")' "out/$1.jsonl" 2>/dev/null | cut -c1-400 | tail -5
-            tail -5 "out/$1.err" | cut -c1-300; }
-          run() { name=$1; shift; touch out/.t; sleep 1
-            timeout 20m coderabbit review --agent --deep "$@" --api-key "$CODERABBIT_API_KEY" > "out/$name.jsonl" 2> "out/$name.err"; rc=$?
-            summarize "$name" "$rc"; echo "-- files written under HOME during $name:"; snap | head -30; }
-          echo "### first-shape of one finding event"; 
-          git checkout -q "$P1"
-          run r1-push1-full --base probe-base
-          jq -s -c '[.[]|select(.type=="finding")][0]|with_entries(.value|=(tostring|.[0:120]))' out/r1-push1-full.jsonl || true
-          git checkout -q "$P2"
-          run r2-push2-checkpoint --base probe-base
-          run r3-push2-fresh --base probe-base --fresh
-          git checkout -q "$P2"
-          run r4-push2-basecommit --base-commit "$(git rev-parse $P1)"
-          echo "### stored findings"; coderabbit review findings --agent 2>&1 | jq -s -c '[.[]|.type]|group_by(.)|map({(.[0]):length})|add' 2>/dev/null | head -3
-          echo "### candidate checkpoint dirs"; find "$HOME" -maxdepth 4 -iname '*coderabbit*' 2>/dev/null | sed "s|$HOME|~|"; ls -la ~/.coderabbit 2>/dev/null | head
-          rm -f out/*.err
-      - uses: actions/upload-artifact@v4
+          set -u
+          mkdir -p "$RUNNER_TEMP/w" out && cd "$RUNNER_TEMP/w"   # remote mode runs outside any checkout
+          umask 077; printf '%s' "$CODERABBIT_API_KEY" > "$RUNNER_TEMP/k"
+          echo "### installed repos for this key"
+          coderabbit api --api-key-file "$RUNNER_TEMP/k" repositories list 2>&1 | jq -r '..|objects|select(has("name") or has("fullName"))|(.fullName // .name)' 2>/dev/null | head -40
+          summarize() { echo "== $1: exit $2"
+            jq -s -c '[.[]|.type]|group_by(.)|map({(.[0]):length})|add' "$GITHUB_WORKSPACE/out/$1.jsonl" 2>/dev/null
+            echo "-- reviewed files:"; jq -s -r '.[]|..|objects|(.reviewedFiles // empty)|.[]|tostring' "$GITHUB_WORKSPACE/out/$1.jsonl" 2>/dev/null | sort -u | head -30
+            echo "-- finding files:"; jq -s -r '.[]|select(.type=="finding")|(.fileName // .file // .path)' "$GITHUB_WORKSPACE/out/$1.jsonl" 2>/dev/null | sort | uniq -c
+            jq -s -c '.[]|select(.type=="complete" or .type=="error")' "$GITHUB_WORKSPACE/out/$1.jsonl" 2>/dev/null | cut -c1-500 | tail -3
+            tail -8 "$GITHUB_WORKSPACE/out/$1.err" | cut -c1-300; }
+          run() { name=$1; shift
+            timeout 20m coderabbit review --agent --deep --remote "$REPO" "$@" --api-key "$CODERABBIT_API_KEY" > "$GITHUB_WORKSPACE/out/$name.jsonl" 2> "$GITHUB_WORKSPACE/out/$name.err"; rc=$?
+            summarize "$name" "$rc"; }
+          run A-base-prior-sha --base "$PRIOR" --source-branch "$HEAD_SHA"
+          run B-base-main --base main --source-branch "$HEAD_SHA"
+          rm -f "$RUNNER_TEMP/k" "$GITHUB_WORKSPACE"/out/*.err
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: cr-probe
+          name: cr-probe-remote
           path: out/
           retention-days: 3

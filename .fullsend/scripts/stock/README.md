@@ -1,12 +1,12 @@
 # Stock Fullsend files
 
 Unmodified copies of files from [fullsend-ai/agents](https://github.com/fullsend-ai/agents)
-at commit `ea29de9bb8b1729b04c0597b48a5c7aae62deb71` (tag `v0.57.1`), the same
+at commit `0dd8e37b7d97dad1fb011c045fcbddfbe063f36d` (tag `v0.59.0`), the same
 commit `harness/review.yaml` names as its `base:`.
 
 | File | Source in `agents` | sha256 |
 |---|---|---|
-| `pre-review.sh` | `scripts/pre-review.sh`, byte for byte | `b033d3c236440aaecead7c36528a5c5de5e5a5f26509d01e49b841bd69758ef5` |
+| `pre-review.sh` | `scripts/pre-review.sh`, byte for byte | `8095c4872a22a8f1d4156b1b7515addb63bdf9fa8d9fbb6ee24700f6778c1187` |
 | `review-categories.json` | the finding `category` enum of `schemas/review-result.schema.json` | `bb7da642233190ebc9ca5a68f8472a6a5c4990afcc6943a511ba1b081c15dc9e` |
 
 `../pre-review.sh` runs `pre-review.sh` as a child process before the host

@@ -289,6 +289,11 @@ def resolve_relay(finding, by_ref, allowed, lowered):
     out = []
     for ref in refs:
         host = dict(by_ref[ref])
+        # An open prior id the review copied onto the relayed finding stays
+        # with it, so the ledger answers that finding instead of minting a
+        # new one. Only one finding can carry an id.
+        if len(refs) == 1 and FINDING_ID_RE.fullmatch(finding.get("id") or ""):
+            host["id"] = finding["id"]
         if finding["category"] in allowed:
             host["category"] = finding["category"]
         if ref in lowered and SEVERITIES.index(finding["severity"]) > SEVERITIES.index(host["severity"]):
@@ -3156,14 +3161,19 @@ prepare_summary_only_result() {
 #   - The allowed categories are the reviewer rows' `categories` in the
 #     registry, limited to scripts/stock/review-categories.json when that file
 #     exists, so the stock pre-script accepts every projected finding.
-#   - Findings only a host adapter produced (CodeRabbit) are left out,
-#     whether they carry the adapter's category or a reviewer category the
-#     relay gave them. The stock pre-script rejects a marker holding a
-#     category it does not know, and the adapter reports them again on
-#     every run.
+#   - A host adapter finding (CodeRabbit) is in the ledger like a reviewer's
+#     when the relay gave it a reviewer category, with `dimension` the
+#     adapter's id. CodeRabbit re-reviews only the commits since the last
+#     review (fetch-coderabbit-context.sh), so it does not report an earlier
+#     finding again: the ledger carries it, and the next review answers its
+#     id like any other. One still in the adapter's own category (the relay
+#     failed) is left out, because the stock pre-script rejects a marker
+#     holding a category it does not know.
 #   - Each finding carries `id`, `actionable` and `dimension` when the result
 #     has them, and the marker carries the posted `action`, in the layout the
-#     stock scripts write. Dispositions are not written.
+#     stock scripts write, plus the stock ledger: open prior findings this
+#     review did not repeat are carried, and dispositions are written so a
+#     closed finding stays closed.
 #   - A findings row that result.producers records as dispatched but not
 #     returned counts as a failed dimension, because the agent may already
 #     have dropped its info-tier failure finding.
@@ -3181,11 +3191,19 @@ append_prior_findings_projection() {
   local result_file="$1" unfiltered_file="$2"
   local registry="${FULLSEND_CONFIG_DIR:-}/dimensions.json"
   local stock_categories="${FULLSEND_CONFIG_DIR:-}/scripts/stock/review-categories.json"
-  local projection="" marker encoded
+  local projection="" projected="" marker encoded cr_marker
+  local prior='{"findings":[]}' mints carried='[]' links='{}'
   [[ -f "${stock_categories}" ]] || stock_categories=/dev/null
+  # The prior ledger pre-review.sh validated (ids already minted there).
+  if [[ -n "${PRIOR_REVIEW_FILE:-}" && -s "${PRIOR_REVIEW_FILE}" ]]; then
+    prior="$(jq -ce 'select(type == "object" and (.findings | type) == "array")' "${PRIOR_REVIEW_FILE}" 2>/dev/null)" \
+      || prior='{"findings":[]}'
+  fi
+  # Opaque ids for findings this review raised for the first time.
+  mints="$(od -An -N2048 -tx1 /dev/urandom | tr -d ' \n' | fold -w16 | head -n 256 | sed 's/^/f_/' | jq -R . | jq -sc .)"
   if [[ -f "${registry}" && -f "${unfiltered_file}" ]]; then
-    projection="$(jq -c --slurpfile unfiltered "${unfiltered_file}" --slurpfile registry "${registry}" \
-      --slurpfile stock "${stock_categories}" '
+    projected="$(jq -c --slurpfile unfiltered "${unfiltered_file}" --slurpfile registry "${registry}" \
+      --slurpfile stock "${stock_categories}" --argjson prior "${prior}" --argjson mints "${mints}" '
       def host_category:
         IN($registry[0].dimensions[] | select(.kind == "cli-adapter") | .categories[]?);
       def allowed_category:
@@ -3195,11 +3213,6 @@ append_prior_findings_projection() {
         type == "string" and length > 0 and . != "N/A" and
         test("^[ -~]+$") and
         (test("(^/|/$|//|(^|/)\\.\\.?(/|$)|[\\\\\\r\\n<>])") | not);
-      # A finding only host adapters produced, whatever category the relay
-      # gave it.
-      def adapter_only:
-        [(.dimension // "") | split(",")[] | gsub("^\\s+|\\s+$"; "") | select(length > 0)]
-        | length > 0 and all(.[]; IN($registry[0].dimensions[] | select(.kind == "cli-adapter") | .id));
       def non_dimensional_category:
         type == "string" and IN(
           "protected-path", "provenance-warning", "scope-authorization-implicit"
@@ -3211,7 +3224,7 @@ append_prior_findings_projection() {
       def projectable:
         (.category | type == "string" and allowed_category) and (.file == "N/A" or (.file | safe_path));
       (.findings // []) as $findings
-      | ($findings | map(select((non_dimensional_finding or (.category | host_category) or adapter_only) | not))) as $dimension_findings
+      | ($findings | map(select((non_dimensional_finding or (.category | host_category)) | not))) as $dimension_findings
       | [$registry[0].dimensions[]
           | select(.kind != "cli-adapter" and ((.output // "findings") == "findings"))
           | .id] as $findings_rows
@@ -3228,28 +3241,86 @@ append_prior_findings_projection() {
       | if (.action | IN("approve", "request-changes", "comment", "reject"))
           and ($dimension_findings | all(.[]; projectable))
           and ($dimension_failed | not) then
-          {
-            version: 2,
-            action,
-            findings: [
-              $dimension_findings[]
-              | {severity, category, file: (if .file == "N/A" then null else .file end)}
-                + (if (.id | type == "string" and test("^f_[A-Za-z0-9]+$")) then {id} else {} end)
-                + (if (.line | type == "number" and . > 0 and floor == .) then {line} else {} end)
-                + (if (.actionable | type) == "boolean" then {actionable} else {} end)
-                + (if (.dimension | type == "string" and test("^[a-z0-9][a-z0-9-]{0,63}$")) then {dimension} else {} end)
-            ]
-          }
-          # The stock pre-script rejects a marker with a repeated id.
-          | .findings |= reduce .[] as $f ([];
-              . as $seen
-              | . + [if ($f.id != null and any($seen[]; .id == $f.id)) then $f | del(.id) else $f end])
+          # The ledger, as the stock post-script keeps it: every current
+          # finding, every prior finding still open that this review did not
+          # repeat, and the closed ones with their dispositions, so the next
+          # review answers the same list instead of starting over.
+          def valid_id: type == "string" and test("^f_[A-Za-z0-9]+$");
+          def closed_status: IN("resolved_by_change", "dismissed_by_human");
+          def project:
+            {severity, category, file: (if .file == "N/A" then null else .file end)}
+            + (if (.id | valid_id) then {id} else {} end)
+            + (if (.line | type == "number" and . > 0 and floor == .) then {line} else {} end)
+            + (if (.actionable | type) == "boolean" then {actionable} else {} end)
+            + (if (.dimension | type == "string" and test("^[a-z0-9][a-z0-9-]{0,63}$")) then {dimension} else {} end);
+          ([ ($prior.dispositions // [])[] | select(type == "object" and (.id | valid_id)) ]) as $pdisp
+          | ([ ($prior.findings // [])[] | select(.id | valid_id) ]) as $pf
+          | ([ $pf[] | .id as $id | ($pdisp | map(select(.id == $id)) | last) as $d
+               | select($d != null and ($d.status | closed_status)) | {id, status: $d.status} ]) as $prior_closed
+          | ([ $prior_closed[].id ]) as $prior_closed_ids
+          | ([ $pf[].id | select(IN($prior_closed_ids[]) | not) ]) as $prior_open_ids
+          # The agent answers open prior ids. Only the host may record a human
+          # dismissal, so the agent cannot close a finding that way.
+          | (reduce ((.dispositions // [])[]
+                | select(type == "object" and (.id | valid_id) and IN(.id; $prior_open_ids[])
+                         and (.status | IN("open", "resolved_by_change", "reclassified"))))
+               as $d ({}; .[$d.id] = {id: $d.id, status: $d.status}) | [.[]]) as $answered
+          | ([ $answered[] | select(.status | closed_status) | .id ]) as $newly_closed_ids
+          # Current findings keep a copied open prior id; any other id is minted.
+          | (reduce $dimension_findings[] as $f ({out: [], seen: [], i: 0};
+                (($f.id | valid_id) and IN($f.id; $prior_open_ids[]) and (IN($f.id; .seen[]) | not)
+                 and (IN($f.id; $newly_closed_ids[]) | not)) as $keep
+                | (if $keep then $f.id else $mints[.i] end) as $nid
+                | .out += [$f + {id: $nid} | project] | .seen += [$nid]
+                | if $keep then . else .i += 1 end)) as $acc
+          | $acc.out as $current
+          | ([ $current[].id ]) as $current_ids
+          | ([ $pf[] | select(IN(.id; $prior_open_ids[]) and (IN(.id; $current_ids[]) | not)
+                               and (IN(.id; $newly_closed_ids[]) | not)) | project ]) as $carried_open
+          | ([ $pf[] | select(IN(.id; $prior_closed_ids[]) or IN(.id; $newly_closed_ids[])) | project ]
+             | if length > 100 then .[(length - 100):] else . end) as $closed_rows
+          | ([ $closed_rows[].id ]) as $closed_ids
+          | {
+              version: 2,
+              action,
+              findings: ($current + $carried_open + $closed_rows),
+              _carried: $carried_open
+            }
+            + ([ ($answered[] | select(.status | closed_status | not)),
+                 ($answered[] | select((.status | closed_status) and IN(.id; $closed_ids[]))),
+                 ($prior_closed[] | select(IN(.id; $closed_ids[]))) ]
+               | if length > 0 then {dispositions: .} else {} end)
         else empty
         end
     ' "${result_file}")" || {
       echo "::warning::Prior-findings projection could not be computed; the next re-review runs as a first review" >&2
-      projection=""
+      projected=""
     }
+    if [[ -n "${projected}" ]]; then
+      projection="$(jq -c 'del(._carried)' <<<"${projected}")"
+      carried="$(jq -c '._carried // []' <<<"${projected}")"
+    fi
+  fi
+  # PR diff links for the carried findings, as the rendered findings have.
+  if [[ "${carried}" != "[]" ]]; then
+    links="$(python3 - "${result_file}" "${carried}" <<'PY' 2>/dev/null || printf '{}'
+import hashlib, json, os, sys
+result = json.load(open(sys.argv[1]))
+repo = (result.get("repo") or os.environ.get("GITHUB_REPOSITORY") or "").strip("/")
+pr = str(result.get("pr_number") or os.environ.get("PR_NUMBER") or "").strip()
+server = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+out = {}
+if repo and pr.isdigit():
+    for f in json.loads(sys.argv[2]):
+        path = (f.get("file") or "").removeprefix("./")
+        if path and path.lower() != "n/a":
+            out[f["id"]] = (f"{server}/{repo}/pull/{pr}/changes#diff-"
+                            + hashlib.sha256(path.encode("utf-8")).hexdigest()
+                            + (f"R{f['line']}" if str(f.get("line") or "").isdigit() else ""))
+print(json.dumps(out))
+PY
+)"
+    jq -e 'type == "object"' <<<"${links}" >/dev/null 2>&1 || links='{}'
   fi
   # Nothing to project: still write a marker, one whose payload the stock
   # pre-script rejects, so the next run is a full first review and text in the
@@ -3257,12 +3328,15 @@ append_prior_findings_projection() {
   [[ -n "${projection}" ]] || projection='{"version":2,"withheld":true}'
   encoded="$(printf '%s' "${projection}" | base64 | tr -d '\n')"
   marker="<!-- fullsend:review-findings-v2:${encoded} -->"
-  jq --arg marker "${marker}" '
+  # The head CodeRabbit reviewed through, for the next run (coderabbit-memory.sh).
+  cr_marker="$(bash "${POST_REVIEW_SCRIPT_DIR}/coderabbit-memory.sh" marker "${result_file}" 2>/dev/null || true)"
+  jq --arg marker "${marker}" --arg cr_marker "${cr_marker}" --argjson carried "${carried}" --argjson links "${links}" '
     # pre-review.sh rejects a comment with a second marker or a history
     # delimiter, so a copy of either in the body would cost the next run its
     # prior findings.
     def strip_reserved:
       gsub("(?m)^<!-- fullsend:review-findings-v[12]:[A-Za-z0-9+/=]+ -->\\r?$"; "")
+      | gsub("(?m)^<!-- coderabbit-memory-v1:[A-Za-z0-9+/=]+ -->\\r?$"; "")
       | gsub("<!-- sticky:history-(start|end) -->"; "")
       | gsub("(?m)^<summary>Previous run( \\([0-9]+\\))?</summary>\\r?$"; "");
     # Removing a substring can join its neighbours into a new reserved string,
@@ -3273,7 +3347,39 @@ append_prior_findings_projection() {
       if (.body | type) == "string" then .body else "" end
       | strip_reserved_fixpoint
     )
-    | .body = ($marker + "\n" + .body)
+    # Open prior findings this review neither restated nor resolved stay
+    # open in the ledger. Show them, so a finding cannot leave the comment
+    # while it is still open, and do not approve over a serious one.
+    | (if ($carried | length) == 0 then . else
+        def esc: tostring | gsub("<"; "&lt;");
+        def dim_name:
+          if . == "coderabbit" then "CodeRabbit"
+          else gsub("-"; " ") | (.[:1] | ascii_upcase) + .[1:] end;
+        def row:
+          ((.file // "N/A") + (if .line then ":" + (.line | tostring) else "" end) | esc | gsub("[\\[\\]]"; "")) as $loc
+          | "- `" + ((.dimension // "review") | dim_name | esc) + "` · **" + (.category | esc) + "** ("
+          + (if $links[.id] then "[" + $loc + "](" + $links[.id] + ")" else "`" + $loc + "`" end)
+          + "): Still open from an earlier review (" + (.severity | esc) + ").";
+        ("### Still open from an earlier review (" + ($carried | length | tostring) + ")\n\n"
+         + "This review neither restated nor resolved these findings, so they are still open. Their description is in the earlier review.\n\n"
+         + ([ $carried[] | row ] | join("\n")) + "\n") as $section
+        # Search with a leading newline so a heading on the first line matches.
+        | .body = "\n" + .body
+        | (.body | index("\n## Findings\n")) as $fi
+        | (if $fi != null then
+             ((.body[($fi + 1):] | index("\n## ")) as $next
+              | if $next != null then ($fi + 1 + $next) else null end)
+           else
+             ([ (.body | index("\n## TODO")), (.body | index("\n<details>")) ] | map(select(. != null)) | min)
+           end) as $at
+        | .body = (if $at == null then .body + "\n" + $section
+                   else .body[:$at] + "\n" + (if $fi == null then "## Findings\n\n" else "" end) + $section + .body[$at:] end)
+        | .body |= .[1:]
+        | if .action == "approve"
+             and any($carried[]; .actionable != false and (.severity | IN("critical", "high")))
+          then .action = "request-changes" else . end
+      end)
+    | .body = ($marker + "\n" + (if $cr_marker == "" then "" else $cr_marker + "\n" end) + .body)
   ' "${result_file}"
 }
 
@@ -5382,9 +5488,48 @@ if bad:
     jq -r '.body' "$1" | grep -E '^<!-- fullsend:review-findings-v2:[A-Za-z0-9+/=]+ -->$' \
       | sed -E 's/^<!-- fullsend:review-findings-v2:(.*) -->$/\1/' | base64 --decode
   }
+  # The ledger across rounds: an open prior finding this review did not
+  # repeat is carried; one it resolved stays closed, with its disposition.
+  printf '%s' '{"version":2,"findings":[{"severity":"high","category":"logic-error","file":"a.ts","line":3,"id":"f_aaaaaaaaaaaaaaaa"},{"severity":"medium","category":"edge-case","file":"b.ts","line":7,"id":"f_bbbbbbbbbbbbbbbb"},{"severity":"low","category":"stale-doc","file":"c.md","id":"f_cccccccccccccccc"}],"dispositions":[{"id":"f_cccccccccccccccc","status":"resolved_by_change"}]}' > "${tmp}/ledger-prior.json"
+  printf '%s' '{"action":"comment","body":"b","findings":[{"severity":"high","category":"logic-error","file":"a.ts","line":3,"description":"d","id":"f_aaaaaaaaaaaaaaaa","dimension":"correctness"},{"severity":"low","category":"missing-test","file":"d.ts","line":1,"description":"d","id":"f_cccccccccccccccc","dimension":"correctness"}],"dispositions":[{"id":"f_aaaaaaaaaaaaaaaa","status":"open"},{"id":"f_cccccccccccccccc","status":"open"}]}' > "${tmp}/ledger-cur.json"
+  PRIOR_REVIEW_FILE="${tmp}/ledger-prior.json" append_prior_findings_projection "${tmp}/ledger-cur.json" "${tmp}/ledger-cur.json" > "${tmp}/ledger-out.json"
+  if [[ "$(_projection_of "${tmp}/ledger-out.json" | jq -c '[.findings[] | select(.file == "d.ts") | .id == "f_cccccccccccccccc"] + [[.findings[].id] | sort] [0:0] + [([.findings[] | select(.file != "d.ts") | .id] | sort)] + [.dispositions]')" \
+        != '[false,["f_aaaaaaaaaaaaaaaa","f_bbbbbbbbbbbbbbbb","f_cccccccccccccccc"],[{"id":"f_aaaaaaaaaaaaaaaa","status":"open"},{"id":"f_cccccccccccccccc","status":"resolved_by_change"}]]' ]]; then
+    echo "FAIL projection: the ledger did not carry the open prior finding, keep the closed one closed, or mint a new id" >&2
+    fail=1
+  else
+    echo "PASS projection carries open prior findings and keeps closed ones closed"
+  fi
+  # A carried open finding stays in the comment; a medium one does not block approval.
+  jq '.action = "approve" | .body = "## Findings\n\n- x\n\n## TODO\n\n- y"' "${tmp}/ledger-cur.json" > "${tmp}/ledger-approve.json"
+  PRIOR_REVIEW_FILE="${tmp}/ledger-prior.json" append_prior_findings_projection "${tmp}/ledger-approve.json" "${tmp}/ledger-approve.json" > "${tmp}/ledger-approve-out.json"
+  if ! jq -e '.action == "approve"
+        and (.body | test("## Findings\n\n- x\n\n### Still open from an earlier review \\(1\\)\n"))
+        and (.body | contains("`edge-case` ") | not) and (.body | contains("- `Review` · **edge-case** (`b.ts:7`): Still open from an earlier review (medium)."))
+        and (.body | test("\n## TODO"))' "${tmp}/ledger-approve-out.json" >/dev/null \
+     || ! PRIOR_REVIEW_FILE="${tmp}/ledger-prior.json" append_prior_findings_projection "${tmp}/ledger-cur.json" "${tmp}/ledger-cur.json" \
+          | jq -e '.action == "comment"' >/dev/null; then
+    echo "FAIL projection: a carried open finding was not shown in the comment" >&2
+    fail=1
+  elif ! jq '.findings[1].severity = "high"' "${tmp}/ledger-prior.json" > "${tmp}/ledger-prior-high.json" \
+     || ! PRIOR_REVIEW_FILE="${tmp}/ledger-prior-high.json" append_prior_findings_projection "${tmp}/ledger-approve.json" "${tmp}/ledger-approve.json" \
+          | jq -e '.action == "request-changes"' >/dev/null; then
+    echo "FAIL projection: the review approved over a carried open high finding" >&2
+    fail=1
+  elif ! jq '.repo = "o/r" | .pr_number = 7' "${tmp}/ledger-approve.json" > "${tmp}/ledger-approve-pr.json" \
+     || ! PRIOR_REVIEW_FILE="${tmp}/ledger-prior.json" append_prior_findings_projection "${tmp}/ledger-approve-pr.json" "${tmp}/ledger-approve-pr.json" \
+          | jq -e --arg a "$(python3 -c 'import hashlib; print(hashlib.sha256(b"b.ts").hexdigest())')" \
+              '.body | contains("([b.ts:7](https://github.com/o/r/pull/7/changes#diff-" + $a + "R7)): Still open")' >/dev/null; then
+    echo "FAIL projection: a carried open finding has no PR diff link" >&2
+    fail=1
+  else
+    echo "PASS carried open findings stay in the comment with a diff link, and a high one blocks approval"
+  fi
+
   printf '%s' '{"action":"request-changes","body":"## Review\n\n<!-- fullsend:review-findings-v2:AAAA -->\nreal text <!-- sticky:history-start -->","findings":[{"severity":"high","category":"off-by-one","file":"a.ts","line":3,"description":"d"},{"severity":"medium","category":"scope-creep","file":"N/A","description":"d"},{"severity":"low","category":"sub-agent-failure","file":"N/A","description":"challenger"},{"severity":"medium","category":"protected-path","file":".github/x.yml","description":"d"},{"severity":"medium","category":"scope-exceeded","dimension":"orchestrator","file":"N/A","description":"d"}]}' > "${tmp}/proj.json"
   append_prior_findings_projection "${tmp}/proj.json" "${tmp}/proj.json" > "${tmp}/proj-out.json"
-  if [[ "$(_projection_of "${tmp}/proj-out.json")" != '{"version":2,"action":"request-changes","findings":[{"severity":"high","category":"off-by-one","file":"a.ts","line":3},{"severity":"medium","category":"scope-creep","file":null}]}' ]]; then
+  if [[ "$(_projection_of "${tmp}/proj-out.json" | jq -c 'del(.findings[].id)')" != '{"version":2,"action":"request-changes","findings":[{"severity":"high","category":"off-by-one","file":"a.ts","line":3},{"severity":"medium","category":"scope-creep","file":null}]}' ]] \
+     || [[ "$(_projection_of "${tmp}/proj-out.json" | jq '[.findings[].id | select(test("^f_[0-9a-f]{16}$"))] | unique | length')" != 2 ]]; then
     echo "FAIL projection: dimension findings were not projected as structured v2 records" >&2
     fail=1
   elif [[ "$(jq -r '.body' "${tmp}/proj-out.json" | grep -c -E 'review-findings-v[12]:|sticky:history')" -ne 1 ]]; then
@@ -5468,15 +5613,16 @@ if bad:
     {severity:"medium",category:"scope-creep",file:"N/A",description:"d",dimension:"intent-coherence,correctness",id:"f_1db6e46ed513e263"},
     {severity:"medium",category:"coderabbit",file:"b.ts",line:"9",description:"d",dimension:"coderabbit"},
     {severity:"medium",category:"edge-case",file:"c.ts",line:4,description:"d",dimension:"coderabbit"}]}' > "${tmp}/proj-stock.json"
-  append_prior_findings_projection "${tmp}/proj-stock.json" "${tmp}/proj-stock.json" > "${tmp}/proj-stock-out.json"
+  printf '%s' '{"version":2,"findings":[{"severity":"high","category":"off-by-one","file":"a.ts","line":3,"id":"f_1db6e46ed513e263"}]}' > "${tmp}/prior-stock.json"
+  PRIOR_REVIEW_FILE="${tmp}/prior-stock.json" append_prior_findings_projection "${tmp}/proj-stock.json" "${tmp}/proj-stock.json" > "${tmp}/proj-stock-out.json"
   if [[ -z "${stock_filter}" ]]; then
     echo "FAIL projection: no marker validator found in scripts/stock/pre-review.sh" >&2
     fail=1
-  elif [[ "$(_projection_of "${tmp}/proj-stock-out.json")" != '{"version":2,"action":"request-changes","findings":[{"severity":"high","category":"off-by-one","file":"a.ts","id":"f_1db6e46ed513e263","line":3,"actionable":true,"dimension":"correctness"},{"severity":"medium","category":"scope-creep","file":null}]}' ]]; then
-    echo "FAIL projection: ids were not carried, or a host adapter finding reached the marker" >&2
+  elif [[ "$(_projection_of "${tmp}/proj-stock-out.json" | jq -c '.findings[1] |= del(.id) | .findings[2] |= del(.id)')" != '{"version":2,"action":"request-changes","findings":[{"severity":"high","category":"off-by-one","file":"a.ts","id":"f_1db6e46ed513e263","line":3,"actionable":true,"dimension":"correctness"},{"severity":"medium","category":"scope-creep","file":null},{"severity":"medium","category":"edge-case","file":"c.ts","line":4,"dimension":"coderabbit"}]}' ]]; then
+    echo "FAIL projection: ids were not carried, or a CodeRabbit finding was not projected under its reviewer category alone" >&2
     fail=1
   elif ! _projection_of "${tmp}/proj-stock-out.json" | jq -ce --argjson marker_version 2 "${stock_filter}" \
-      | jq -e '(.findings | length == 2) and .findings[0].id == "f_1db6e46ed513e263" and .action == "request-changes"' >/dev/null \
+      | jq -e '(.findings | length == 3) and .findings[0].id == "f_1db6e46ed513e263" and (.findings[2].id | test("^f_")) and .action == "request-changes"' >/dev/null \
     || ! _projection_of "${tmp}/proj-out.json" | jq -ce --argjson marker_version 2 "${stock_filter}" >/dev/null; then
     echo "FAIL projection: the stock pre-review validator rejected the marker post-review.sh wrote" >&2
     fail=1
@@ -5488,7 +5634,7 @@ if bad:
     echo "FAIL projection: the stock validator accepted the withheld sentinel, so a lossy review would not force a first review" >&2
     fail=1
   else
-    echo "PASS projection carries ids, leaves out host adapter findings and passes the stock pre-review validator"
+    echo "PASS projection carries ids, keeps CodeRabbit findings under a reviewer category, leaves out the adapter category, and passes the stock pre-review validator"
   fi
 
   # ---------------------------------------------------------------------------
@@ -5676,7 +5822,8 @@ Draft202012Validator(json.load(open(sys.argv[1], encoding='utf-8'))).validate(js
   fi
   # The marker for the next run: ids carried, CodeRabbit left out, inline
   # comments still suppressed in the copy handed to the CLI.
-  append_prior_findings_projection "${out}" "${norm}" > "${case_dir}/projected.json"
+  printf '%s' '{"version":2,"findings":[{"severity":"medium","category":"off-by-one","file":"frontend/src/utilities/pageRange.ts","line":5,"id":"f_1db6e46ed513e263"},{"severity":"low","category":"naming-convention","file":"frontend/src/utilities/pageRange.ts","line":13,"id":"f_7aff804f420b4abd"}]}' > "${case_dir}/prior.json"
+  PRIOR_REVIEW_FILE="${case_dir}/prior.json" append_prior_findings_projection "${out}" "${norm}" > "${case_dir}/projected.json"
   prepare_summary_only_result "${case_dir}/projected.json" "${case_dir}/posted.json"
   if [[ "$(_projection_of "${case_dir}/projected.json")" != '{"version":2,"action":"comment","findings":[{"severity":"medium","category":"off-by-one","file":"frontend/src/utilities/pageRange.ts","id":"f_1db6e46ed513e263","line":5,"actionable":true,"dimension":"correctness"},{"severity":"low","category":"naming-convention","file":"frontend/src/utilities/pageRange.ts","id":"f_7aff804f420b4abd","line":13,"actionable":false,"dimension":"style-conventions"}]}' ]]; then
     echo "FAIL normalize marker: expected the two reviewer findings with ids and no CodeRabbit finding" >&2
@@ -5689,6 +5836,37 @@ Draft202012Validator(json.load(open(sys.argv[1], encoding='utf-8'))).validate(js
     fail=1
   else
     echo "PASS normalize marker carries ids, leaves CodeRabbit out, and the CLI payload has no line numbers"
+  fi
+  # CodeRabbit's checkpoint: the head it reviewed through, in a second marker
+  # the next run's pre-review reads back to scope CodeRabbit to new commits.
+  # Written only when every CodeRabbit finding is in the ledger, so here with
+  # the relay's reviewer category on the one CodeRabbit finding.
+  if jq -r '.body' "${case_dir}/projected.json" | grep -q '^<!-- coderabbit-memory-v1:'; then
+    echo "FAIL coderabbit checkpoint: written although a CodeRabbit finding is outside the ledger" >&2
+    fail=1
+  fi
+  jq '(.findings[] | select(.dimension == "coderabbit") | .category) = "edge-case"' "${out}" > "${case_dir}/out-relayed.json"
+  PRIOR_REVIEW_FILE="${case_dir}/prior.json" append_prior_findings_projection "${case_dir}/out-relayed.json" "${norm}" > "${case_dir}/projected.json"
+  if ! jq -r '.body' "${case_dir}/projected.json" | sed -n '2p' \
+       | grep -qE '^<!-- coderabbit-memory-v1:[A-Za-z0-9+/=]+ -->$'; then
+    echo "FAIL coderabbit memory: no marker on the second line of the body" >&2
+    fail=1
+  # As the runner posts it (internal/sticky): its marker line, the body's
+  # first line as is, and every later "<!-- fullsend:" opener escaped.
+  elif ! (jq -r '.body' "${case_dir}/projected.json" \
+            | awk 'BEGIN { print "<!-- fullsend:review-agent -->" }
+                   NR > 1 { gsub(/<!--[[:space:]]*[Ff][Uu][Ll][Ll][Ss][Ee][Nn][Dd][[:space:]]*:/, "\\&lt;!-- fullsend:") } { print }' \
+            > "${case_dir}/sticky.md"
+          export PRIOR_REVIEW_FILE="${case_dir}/sticky.md" PRIOR_REVIEW_PROVENANCE=bot-verified
+          export PRIOR_REVIEW_SHA="$(jq -r '.head_sha' "${case_dir}/projected.json")"
+          mkdir -p "${case_dir}/memory/scripts" && cp "${POST_REVIEW_SCRIPT_DIR}/coderabbit-memory.sh" "${case_dir}/memory/scripts/"
+          bash "${case_dir}/memory/scripts/coderabbit-memory.sh" capture >/dev/null
+          jq -e --arg sha "${PRIOR_REVIEW_SHA}" '.head_sha == $sha and .findings == []' \
+            "${case_dir}/memory/.run/coderabbit-prior.json" >/dev/null); then
+    echo "FAIL coderabbit checkpoint: the next run could not read back the head CodeRabbit reviewed" >&2
+    fail=1
+  else
+    echo "PASS coderabbit checkpoint round-trips through the runner's escaping"
   fi
 
   # Each side file missing, then malformed.
@@ -5969,7 +6147,7 @@ Draft202012Validator(json.load(open(sys.argv[1], encoding='utf-8'))).validate(js
   r1="$(relayed high logic-error a.ts "[coderabbit-1] Duplicate of the reviewer finding.")"
   r2="$(relayed high edge-case b.ts "[coderabbit-2] Author justified this one.")"
   r3="$(relayed high edge-case c.ts "[coderabbit-3] Severity is inflated here.")"
-  r4="$(relayed medium nil-deref d.ts "[coderabbit-4] Reworded by the relay.")"
+  r4="$(relayed medium nil-deref d.ts "[coderabbit-4] Reworded by the relay." | jq -c '. + {id: "f_c0de4abb1e000004"}')"
   r6="$(relayed critical uxd-evaluate-code-heuristics f.ts "[coderabbit-6] The relay tried to raise this.")"
   r99="$(relayed high logic-error z.ts "[coderabbit-99] No such finding.")"
   r3low="$(jq -c '.severity = "low"' <<<"${r3}")"
@@ -5985,13 +6163,14 @@ Draft202012Validator(json.load(open(sys.argv[1], encoding='utf-8'))).validate(js
         $r6 + {challenger_action: "kept", challenger_reason: "Confirmed at f.ts:3."},
         $r99 + {challenger_action: "kept", challenger_reason: "Kept."}]}' > "${case_dir}/output/odh/challenger.json"
   norm_run
-  norm_expect "relayed CodeRabbit findings are adjudicated and turned back into CodeRabbit's own" \
+  norm_expect "relayed CodeRabbit findings are adjudicated, turned back into CodeRabbit's own, and keep a prior id" \
     '([.findings[] | [.dimension, .file, .severity, .category, .description]] == [
         ["correctness","a.ts","medium","logic-error","Index is off by one."],
         ["coderabbit","c.ts","low","edge-case","Severity is inflated here."],
         ["coderabbit","d.ts","medium","nil-deref","Confirmed by the challenger."],
         ["coderabbit","f.ts","low","coderabbit","The relay tried to raise this."],
         ["coderabbit","e.ts","medium","coderabbit","The relay left this out."]])
+     and .findings[2].id == "f_c0de4abb1e000004" and ([.findings[] | select(.id)] | length == 1)
      and ([.producers.challenger.removed_findings[] | [.dimension, .file, .challenger_action, .description]] == [["coderabbit","b.ts","justified","Author justified this one."]])
      and (.producers.challenger | .status == "ran" and .input == 6 and .kept == 3 and .removed == 1 and .merged == 1 and .downgraded == 1)
      and ((.producers.raised | has("host-findings")) | not) and (.producers.raised.coderabbit | length == 6 and .[2].severity == "high")

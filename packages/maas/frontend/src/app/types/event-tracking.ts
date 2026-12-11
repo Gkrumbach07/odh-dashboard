@@ -627,8 +627,6 @@ export enum ApiKeyBulkRevokeMode {
 /** Where the API key access details (View) modal was opened from. */
 export enum ApiKeyAccessModalInitiatedFrom {
   ACCESS_COLUMN = 'access-column',
-  MODEL_ROW = 'model-row',
-  KEBAB_MENU = 'kebab-menu',
 }
 
 /** Which access detail field was copied. */
@@ -715,6 +713,7 @@ export type ApiKeyAccessModalClosedProperties = {
   keyCopied: boolean;
   detailsExpanded: boolean;
   secondsOpen: number;
+  initiatedFrom: ApiKeyAccessInitiatedFrom;
 };
 
 export type ApiKeyRevokedProperties = {

@@ -2,7 +2,7 @@
 
 How Fullsend PR review is set up in this repository. The review runs the stock
 `pr-review` skill from [fullsend-ai/agents](https://github.com/fullsend-ai/agents)
-v0.58.0 (`8f5ebd4a`). This directory holds the dashboard layer on top of it:
+v0.59.0 (`0dd8e37b`). This directory holds the dashboard layer on top of it:
 extra reviewer personas, host adapters, and the host script that renders the
 sticky comment and computes the verdict.
 
@@ -26,7 +26,7 @@ flowchart TD
 ```
 
 1. **Shim (stock).** [`fullsend.yaml`](../.github/workflows/fullsend.yaml) is
-   the unmodified v0.58.0 shim. It forwards events to Fullsend's
+   the unmodified v0.59.0 shim. It forwards events to Fullsend's
    `reusable-dispatch.yml`.
    [`fullsend-fork-pr.yaml`](../.github/workflows/fullsend-fork-pr.yaml) is
    the stock stub that hands fork PR events to it. See
@@ -68,6 +68,8 @@ flowchart TD
 | [`scripts/pre-review.sh`](scripts/pre-review.sh) | A harness has one `pre_script` and an overlay's replaces the base's, so the wrapper runs the stock script itself and then the adapters. |
 | [`scripts/stock/`](scripts/stock/README.md) | Byte-identical copy of the stock pre-script and the stock finding category enum, pinned by `SHA256SUMS`. The wrapper refuses to run when a file does not match. |
 | `scripts/fetch-jira-context.sh`, `scripts/fetch-coderabbit-context.sh`, `scripts/setup-coderabbit-cli.sh`, `scripts/fetch-pr-images.sh`, `scripts/fetch_pr_images.py` | Host adapters. They use credentials that must not reach the sandbox. |
+| [`scripts/coderabbit-memory.sh`](scripts/coderabbit-memory.sh) | Scopes CodeRabbit re-reviews to the commits since the head it last reviewed, and writes the checkpoint marker that records that head. |
+| [`scripts/ledger-changed-code.sh`](scripts/ledger-changed-code.sh) | Records earlier findings on code a push changed as `resolved_by_change` before the re-review starts; the changed code is reviewed again. |
 | [`scripts/post-review.sh`](scripts/post-review.sh) | The single sticky comment, the policy-driven verdict, checks, product ask and signals. The stock result has no place for these. |
 | [`dimensions.json`](dimensions.json) | Host-side registry: labels, output kinds, finding categories and the adapter rows. It does not drive dispatch. |
 | [`rating-policy.json`](rating-policy.json) | Blocking severities, refuse-approve levels, confidence cap and product-ask floor. |
@@ -122,7 +124,10 @@ runs the same three, plus the Python unit tests, on PRs that touch
 
 The name is historical. Since Fullsend v0.58.0 `fullsend post-review` posts
 this comment anew on every run and no longer edits the previous one, so the
-newest review comment on a PR is the current one. Fullsend cuts an over-long
+newest review comment on a PR is the current one. Since v0.59.0 it also
+minimizes the earlier review comments from the same author as outdated, so
+only the newest one stays expanded. Failure and stale-head notices carry their
+own marker and fold nothing. Fullsend cuts an over-long
 comment from the end, which is where the Producers and Challenger sections
 are.
 
@@ -142,19 +147,61 @@ Layout, in order:
 4. `## Findings`, grouped by severity, then `### Justified (N)` when present.
    On `approve` with neither, the host renders "Looks good to me."
 5. `## Product ask`
-6. `## TODO` (omitted when empty). The host builds it from the findings,
-   checks and verdict, and adds the protected-path notice when a changed file
-   matches `REVIEW_PROTECTED_PATHS`.
+6. `## TODO` (omitted when empty). The host summarizes the findings as
+   gating/non-gating counts and keeps only Judgement bullets — the human
+   actions a reader cannot get from the sections above, including the
+   protected-path notice when a changed file matches `REVIEW_PROTECTED_PATHS`.
 7. Collapsed **Review details**: Producers, Challenger (counts and the removed
    audit), Evidence inspected, Labels
 
 The first line of the body is a `<!-- fullsend:review-findings-v2:<base64> -->`
 marker. The stock pre-script of the next run validates it and turns it into
-the prior-findings ledger. It holds reviewer findings only: CodeRabbit
-findings are left out because the stock validator rejects their category.
+the prior-findings ledger. It holds the reviewers' findings and CodeRabbit's
+under the reviewer category the relay gave them (`dimension: coderabbit`). A
+CodeRabbit finding still in its own `coderabbit` category, because the relay
+dropped it or failed, is left out: the stock validator rejects that
+category.
+An open prior finding the review neither restated nor resolved stays open in
+the ledger, so the comment lists it under Findings, in "Still open from an
+earlier review", with its location and severity; a high or critical one
+keeps the review from approving.
 When a finding cannot be represented or a reviewer failed, the payload is a
 withheld sentinel and the next run is a first review. This needs
 the marker on the first line, which is where the host writes it.
+
+When CodeRabbit completed and every CodeRabbit finding is in the ledger, the
+second line is a `<!-- coderabbit-memory-v1:<base64> -->` checkpoint: the head
+CodeRabbit reviewed through, and no finding text. The next run reads it (see
+CodeRabbit below), and only from the line right after the review-findings-v2
+marker. It is not a
+`<!-- fullsend:` marker because the runner escapes every one of those it did
+not write itself before posting.
+
+### TODO summary
+
+`## TODO` summarizes the findings rather than listing them. Its counts are
+derived from the findings the severity headings render, so the two can never
+disagree.
+
+- One fixed lead sentence: "Address all **gating** findings. Addressing
+  **non-gating** findings is optional."
+- One line per non-empty bucket:
+  `- **N gating** (<counts>) — M with a suggested fix`. Severities are
+  ordered critical → high → medium → low → info, and zero-count severities
+  are omitted.
+- **Gating** is a severity in `blocking_finding_severities`; everything else
+  is non-gating. A protected-path finding keeps its severity's bucket even
+  though its category routes the verdict to `comment`. Justified findings
+  are excluded from both counts.
+- `M` is the number of findings in the bucket with a non-empty `remediation`.
+- The counts come from `result.findings` (after the severity filter,
+  protected-path normalization and host todos) — never from agent-authored
+  `todo[]` prose.
+- Only Judgement items are rendered; `findings`, `checks` and `nits` items are
+  accepted but not shown (filtered by category, never by matching text).
+  Judgement bullets that repeat a finding description/remediation or a check
+  summary are omitted, and the protected-path approval appears exactly once.
+- The section is omitted when both buckets and the Judgement bullets are empty.
 
 ### Producers table
 
@@ -167,7 +214,7 @@ and Result:
 | Type | Result cell |
 | --- | --- |
 | `findings` | As raised, before the challenger: `N findings: cat1, cat2` or `No findings.` |
-| `check` | `<status> — <summary>` |
+| `check` | One row: `<status> — <summary>`. Several: `N checks: 2 pass, 1 warning` (per-status counts; per-aspect detail is in `### Checks`) |
 | `signal` | `risk <level> · confidence <level>` |
 | `section` | `product_ask <status>` |
 | `context` | `Context available.`, or the adapter's reason token |
@@ -259,7 +306,15 @@ file matches `REVIEW_PROTECTED_PATHS`. Separately, an `approve` for a PR that
 touches a protected path is downgraded to `comment`.
 
 **Checks.** `pass`, `warning` and `not-applicable` do not affect the action.
-A check whose side file is missing or unreadable becomes `could-not-verify`.
+A `check:*` producer is one of two shapes. It may declare its sub-checks in
+`dimensions.json` `checks[]`, and the Checks table then renders one row per
+returned sub-check, labelled from the registry. Or it may declare nothing,
+which is the single-check form: the producer's own id is the check id and it
+returns one row. Rows are ordered by dispatch order, then declaration order. The
+rule above applies per row: one `fail` sub-check requests changes even when the
+producer's other rows pass, and one `could-not-verify` row blocks approval. A
+check whose side file is missing or unreadable becomes one `could-not-verify`
+row per declared sub-check.
 
 **Adapters.** `ok`, `skipped` and `none` do not affect the action. `error`
 (rate limit, CLI failure, no envelope) refuses approval and is named in the
@@ -276,7 +331,29 @@ mismatch floors it at `low`. The host does not change risk.
 | Check | Role |
 | --- | --- |
 | `pr-description-review` | Surface: are Problem, Solution and Evidence present in the PR body? |
-| `test-impact-review` | Depth: Automation, Efficiency and Evidence depth, including the images attached to the PR. It may return `fail`, which maps to `request-changes`. |
+| `test-impact-review` | Depth: Automation, Efficiency, Evidence depth and Visual evidence, including the images attached to the PR. Any aspect may return `fail`, which maps to `request-changes`. |
+
+Both are multi-check producers. They declare their sub-checks in
+[`dimensions.json`](dimensions.json) `checks[]`, write one check object per
+declared id to their side file, and each renders as its own `### Checks` row:
+
+| Producer | Declared check ids |
+| --- | --- |
+| `test-impact-review` | `test-impact-automation` (Automation), `test-impact-efficiency` (Efficiency), `test-impact-evidence` (Evidence depth), `test-impact-visual` (Visual evidence) |
+| `pr-description-review` | `pr-description-problem` (Problem), `pr-description-solution` (Solution), `pr-description-evidence` (Evidence) |
+
+Gating stays per row: one `fail` sub-check requests changes and one
+`could-not-verify` sub-check blocks approval, even when the producer's other
+rows pass. `not-applicable` rows never add TODO noise. The host labels every
+row from the registry; a persona never names a row. Single-check producers
+need no change: a row without `checks[]` is one check whose id is the row id.
+
+A check producer that did not run leaves its declared rows unverified. A
+`check:*` adapter is a producer by output kind, not by adapter status: even a
+`skipped` one backfills its declared rows as `could-not-verify`, because a
+readiness check that never happened cannot silently approve. That differs from a
+`findings` adapter, whose `skipped` or `none` status contributes nothing and
+leaves the approve path open.
 
 The criteria live in the skills
 ([`pr-description-review`](../.claude/skills/pr-description-review/SKILL.md),
@@ -343,10 +420,39 @@ GitHub.
   account for as CodeRabbit reported it. They count toward the action by
   severity like any other finding (contract in
   [`personas/README.md`](personas/README.md)).
+- **CodeRabbit re-reviews.** [`coderabbit-memory.sh`](scripts/coderabbit-memory.sh)
+  makes a re-review behave like CodeRabbit's own PR review, which looks only
+  at the commits pushed since its last review. Reviewing the whole branch on
+  every run, the CLI sampled different issues each time, so every push
+  reported older issues on untouched code as new. When the previous review's
+  checkpoint is usable (verified author, same head) and this head only adds
+  commits to that head, the adapter passes that head as `--base`: the server
+  reviews from the merge base, so only the new commits are reviewed. The
+  earlier CodeRabbit findings are in the findings ledger, so the review
+  answers each one like a reviewer's: still open, resolved by the change, or
+  reclassified. On the same head the CLI does not run again. After a rebase
+  or force push, or without a usable checkpoint, CodeRabbit reviews the whole
+  PR. Envelope `review.memory` records how the run was scoped;
+  `review.scope_base` records the base of a scoped run.
+- **Prior findings on changed code.**
+  [`ledger-changed-code.sh`](scripts/ledger-changed-code.sh) runs after the
+  stock pre-script validated the findings ledger. An open finding within
+  three lines of code the push changed, or in a file it removed or renamed,
+  is recorded as `resolved_by_change`; the changed code is reviewed again in
+  the same run, so a problem that is still there is raised again. Without
+  this the reviewer had to decide whether an old finding survived in code it
+  had not seen, and failed the review (`ambiguous-findings`) when it could
+  not tell. Only for a push that adds commits to the previously reviewed
+  head.
 - **PR images.** [`fetch-pr-images.sh`](scripts/fetch-pr-images.sh) captures
-  GitHub-hosted images referenced by the PR body and issue comments and
-  stages `pr-images.json` and `pr-images.tar.gz` for `test-impact-review`.
-  Every failure is a skip reason or a warning, never a failed review. The
+  GitHub-hosted images referenced by the PR body and stages `pr-images.json`
+  and `pr-images.tar.gz` for `test-impact-review`. PR issue comments are not
+  a media source. Every artifact carries a stable `label` (`Image 1`,
+  `Video 1`, ...) and its body order in `position`, so reviewers cite
+  `[Image 1](source_url)` instead of a UUID; animated GIFs are kept and carry
+  a frame count, and a recording is catalogued in the manifest's `videos`
+  list by container and declared size without being downloaded. Every
+  failure is a skip reason or a warning, never a failed review. The
   limits are environment overrides read by
   [`fetch_pr_images.py`](scripts/fetch_pr_images.py): `REVIEW_PR_IMAGES_MAX`,
   `REVIEW_PR_IMAGE_MAX_BYTES`, `REVIEW_PR_IMAGES_MAX_BYTES`,
@@ -368,14 +474,15 @@ GitHub.
    places together.
 4. **Registry row.** Add a row to [`dimensions.json`](dimensions.json) with
    `id` equal to the persona name, a `label`, and `output`: `findings`,
-   `check:<name>`, `section:<name>` or `signal:<name>`. Run
-   `scripts/validate-dimensions.sh`.
+   `check:<name>`, `section:<name>` or `signal:<name>`. A `check:*` producer
+   that evaluates several independent aspects declares them in `checks[]`
+   (`[{id,label}]`); run `scripts/validate-dimensions.sh`.
 5. **Side file, if not findings.** The persona writes
    `/sandbox/workspace/output/odh/<name>.json` once and returns `[]`. Follow
    the contract in [`personas/README.md`](personas/README.md). The host reads
-   a check row's `check` object and a signal row's `risk`, `confidence` and
-   `change_summary`; a new section needs rendering support in
-   `post-review.sh`.
+   a check row's `checks[]` array (or a single `check` object) and a signal
+   row's `risk`, `confidence` and `change_summary`; a new section needs
+   rendering support in `post-review.sh`.
 6. **Categories.** A findings reviewer may use only values from the stock
    enum in [`scripts/stock/review-categories.json`](scripts/stock/review-categories.json).
    List them in both the persona frontmatter and the registry row, and map the
@@ -480,7 +587,8 @@ its own orchestrator.
   comments `/fs-review`.
 - Each review run posts a new comment. Fullsend v0.58.0 removed the comment
   that was edited in place, so a PR's thread holds one review comment per
-  run and the newest one is current.
+  run and the newest one is current. From v0.59.0 the earlier ones are
+  minimized as outdated.
 - Draft PRs are no longer filtered out by the shim.
 - There is no investigator brief before dispatch. Each reviewer starts from
   the stock context.
@@ -492,10 +600,10 @@ its own orchestrator.
   each one's category. If the relay or the challenger fails they are shown
   as CodeRabbit reported them, unadjudicated.
 - Checks and product ask come from side files. When a reviewer does not
-  write one, a check shows `could-not-verify`, and product ask is omitted with
-  a note under Evidence inspected.
-- The orchestrator no longer synthesizes `## TODO`. The host builds it from
-  the findings, checks and verdict with a fixed recipe.
+  write one, a check shows one `could-not-verify` row per declared sub-check,
+  and product ask is omitted with a note under Evidence inspected.
+- The orchestrator no longer synthesizes `## TODO`. The host summarizes the
+  findings as gating/non-gating counts and keeps only Judgement bullets.
 - The local orchestrator `SKILL.md`, `agents/review.md`, the vendored stock
   personas, the meta-prompts and the `producers.json` ledger are gone.
 - Finding categories are the stock ones:

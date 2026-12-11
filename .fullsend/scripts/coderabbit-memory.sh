@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2015,SC2016 # jq programs are single-quoted on purpose; self-test asserts use a && b || c
+# CodeRabbit re-review checkpoint. CodeRabbit's own PR-attached review looks
+# only at the commits pushed since its last review. Run from Fullsend, the CLI
+# reviewed the whole branch on every push and reported a different sample of
+# issues each time, so older issues on untouched code kept arriving as new.
+# A re-review now asks CodeRabbit only about the commits since the last head
+# it reviewed (fetch-coderabbit-context.sh, given the base by pre-review.sh).
+# CodeRabbit's earlier findings are not kept here: they are in the review
+# ledger with the reviewers' findings (post-review.sh), and the review answers
+# them there like any other prior finding.
+#
+# Four steps, all run on the host:
+#
+#   capture     pre-review.sh, before the stock script rewrites
+#               PRIOR_REVIEW_FILE: reads the checkpoint marker post-review.sh
+#               wrote into the previous review (the head CodeRabbit reviewed
+#               through) into .run/coderabbit-prior.json. Only from a prior
+#               review whose author the runner verified, and only for the
+#               head it reviewed.
+#   scope-base  pre-review.sh, before the adapters run: prints that head when
+#               this head only adds commits to it, so CodeRabbit reviews just
+#               those commits. Prints nothing otherwise (first review, a
+#               prior review where CodeRabbit did not complete, rebase, force
+#               push).
+#   scope       pre-review.sh, after the adapters ran: records on
+#               .run/coderabbit.json how the review was scoped. It never adds
+#               or removes a finding.
+#   marker      post-review.sh: the checkpoint marker, written only when
+#               CodeRabbit completed in this review.
+#
+# Nothing CodeRabbit reports is filtered out. Fails open to the full review.
+#
+# Usage:
+#   coderabbit-memory.sh capture
+#   coderabbit-memory.sh scope-base
+#   coderabbit-memory.sh scope
+#   coderabbit-memory.sh marker <result.json>
+#   coderabbit-memory.sh --self-test
+set -euo pipefail
+
+_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_RUN_DIR="${_DIR}/../.run"
+# Not a "<!-- fullsend:" marker: the runner escapes every one of those it did
+# not write itself (statuscomment.NeutralizeMarkers), so it would not survive
+# posting. capture accepts it only on the line right after the runner's
+# review-findings-v2 marker, which agent text cannot reach.
+_MARKER_PREFIX='<!-- coderabbit-memory-v1:'
+
+# The shape a memory payload must have. Used on capture (untrusted input from
+# a comment body) and on marker (before it is written).
+memory_filter='
+  def safe_path:
+    type == "string" and length > 0 and length <= 512 and . != "N/A" and
+    test("^[ -~]+$") and
+    (test("(^/|/$|//|(^|/)\\.\\.?(/|$)|[\\\\\\r\\n<>])") | not);
+  def safe_text: type == "string" and length > 0 and length <= 4000;
+  if type == "object"
+     and ((keys - ["version", "head_sha", "findings"]) | length == 0)
+     and .version == 1
+     and (.head_sha | type == "string" and test("^[0-9a-f]{40}$"))
+     and (.findings | type == "array" and length == 0)
+     and all(.findings[];
+       type == "object"
+       and ((keys - ["severity", "file", "line", "description", "remediation"]) | length == 0)
+       and (.severity | IN("info", "low", "medium", "high", "critical"))
+       and (.file | safe_path)
+       and (.line == null or (.line | type == "number" and . > 0 and floor == .))
+       and (.description | safe_text)
+       and (.remediation == null or (.remediation | safe_text)))
+  then . else error("invalid coderabbit memory") end'
+
+# capture: PRIOR_REVIEW_FILE (raw prior sticky body), PRIOR_REVIEW_PROVENANCE,
+# PRIOR_REVIEW_SHA -> .run/coderabbit-prior.json, or nothing.
+capture() {
+  local out="${_RUN_DIR}/coderabbit-prior.json" encoded
+  local -a markers
+  rm -f "${out}"
+  [[ -n "${PRIOR_REVIEW_FILE:-}" && -s "${PRIOR_REVIEW_FILE}" ]] || return 0
+  case "${PRIOR_REVIEW_PROVENANCE:-none}" in
+    app-verified|bot-verified) ;;
+    *) echo "CodeRabbit memory: prior review not verified; full CodeRabbit review"; return 0 ;;
+  esac
+  # Only the current section: older sections in the sticky history describe
+  # older heads.
+  mapfile -t markers < <(awk '/<!-- sticky:history-start -->/{exit} {sub(/\r$/, ""); print}' \
+    "${PRIOR_REVIEW_FILE}" \
+    | awk 'after { print; after = 0 } /^<!-- fullsend:review-findings-v2:[A-Za-z0-9+\/=]+ -->$/ { after = 1 }' \
+    | grep -E '^<!-- coderabbit-memory-v1:[A-Za-z0-9+/=]+ -->$' || true)
+  if [[ ${#markers[@]} -ne 1 ]]; then
+    echo "CodeRabbit memory: none in the prior review; full CodeRabbit review"
+    return 0
+  fi
+  encoded="${markers[0]#"${_MARKER_PREFIX}"}"
+  encoded="${encoded% -->}"
+  mkdir -p "${_RUN_DIR}"
+  if printf '%s' "${encoded}" | base64 --decode 2>/dev/null \
+      | jq -ce --arg sha "${PRIOR_REVIEW_SHA:-}" "${memory_filter}"'
+          | if $sha == "" or .head_sha == $sha then . else error("head mismatch") end' \
+      > "${out}.tmp" 2>/dev/null; then
+    mv "${out}.tmp" "${out}"
+    echo "CodeRabbit memory: $(jq '.findings | length' "${out}") finding(s) from the review of $(jq -r '.head_sha' "${out}")"
+  else
+    rm -f "${out}.tmp"
+    echo "::warning::CodeRabbit memory in the prior review is invalid; full CodeRabbit review"
+  fi
+}
+
+# The head the captured memory describes, or nothing.
+prior_sha() {
+  jq -r '.head_sha // empty' "${_RUN_DIR}/coderabbit-prior.json" 2>/dev/null || true
+}
+
+# What changed between the prior head and this one, when this head only adds
+# commits to it: {mode: "incremental", files: [{filename, previous_filename,
+# status, patch}]}. Fails otherwise. Uses GH_TOKEN from the caller.
+changes_since() {
+  local repo="$1" prior="$2" head="$3" cmp
+  cmp="$(gh api "repos/${repo}/compare/${prior}...${head}?per_page=100")" || return 1
+  jq -ce 'if .status == "ahead" and ((.files // []) | length) < 300
+          then {mode: "incremental", files: [.files[] | {filename, previous_filename, status, patch}]}
+          else error("not a fast-forward of the prior head") end' <<<"${cmp}"
+}
+
+# scope-base: REPO, PR_HEAD_SHA, GH_TOKEN. Prints the prior head when this
+# head only adds commits to it and its CodeRabbit findings were captured.
+scope_base() {
+  local prior
+  prior="$(prior_sha)"
+  [[ -n "${prior}" && "${prior}" != "${PR_HEAD_SHA:-}" ]] || return 0
+  [[ "${REPO:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ && "${PR_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || return 0
+  changes_since "${REPO}" "${prior}" "${PR_HEAD_SHA}" > "${_RUN_DIR}/coderabbit-changes.json" 2>/dev/null \
+    || { rm -f "${_RUN_DIR}/coderabbit-changes.json"; return 0; }
+  printf '%s\n' "${prior}"
+}
+
+# scope: PR_HEAD_SHA, and .run/coderabbit-changes.json from scope-base.
+# Records on the envelope how this run's CodeRabbit review was scoped. It
+# never adds or removes a finding: CodeRabbit's earlier findings are in the
+# review ledger, and the review answers them there.
+scope() {
+  local envelope="${_RUN_DIR}/coderabbit.json" prior mode tmp
+  [[ -s "${_RUN_DIR}/coderabbit-prior.json" && -s "${envelope}" ]] || return 0
+  if ! jq -e '.status == "ok" and (.findings | type == "array")' "${envelope}" >/dev/null 2>&1; then
+    echo "CodeRabbit memory: CodeRabbit did not complete; its status is reported as it is"
+    return 0
+  fi
+  prior="$(prior_sha)"
+  if [[ "${prior}" == "${PR_HEAD_SHA:-}" ]]; then
+    mode=same-head
+  elif jq -e --arg prior "${prior}" '.review.scope_base == $prior' "${envelope}" >/dev/null 2>&1; then
+    mode=incremental
+  else
+    mode=full
+  fi
+  tmp="$(mktemp)"
+  if jq --arg prior "${prior}" --arg mode "${mode}" \
+      '.review = ((.review // {}) + {memory: {prior_head_sha: $prior, mode: $mode, new_findings: (.findings | length)}})' \
+      "${envelope}" > "${tmp}"; then
+    mv "${tmp}" "${envelope}"
+    echo "CodeRabbit memory: $(jq -c '.review.memory' "${envelope}")"
+  else
+    rm -f "${tmp}"
+  fi
+}
+
+# marker <result.json>: the marker line for the CodeRabbit findings this
+# review posts, or nothing when CodeRabbit did not complete (the next run
+# then reviews in full). Findings the relay merged into a reviewer's finding
+# belong to the reviewer ledger, not here.
+marker() {
+  local result="$1" payload encoded
+  payload="$(jq -c '
+    # Only when every CodeRabbit finding this review posts is in the ledger:
+    # one still in the adapter category (the relay dropped it or failed) is
+    # not, so the next CodeRabbit run reviews the whole branch again.
+    if (.head_sha | type == "string" and test("^[0-9a-f]{40}$"))
+       and any(.producers.adapters[]?; .id == "coderabbit" and .status == "ok")
+       and all(.findings[]?; .category != "coderabbit")
+    then {version: 1, head_sha, findings: []} else empty end' "${result}" 2>/dev/null)" || return 0
+  [[ -n "${payload}" ]] || return 0
+  payload="$(jq -c "${memory_filter}" <<<"${payload}" 2>/dev/null)" || return 0
+  encoded="$(printf '%s' "${payload}" | base64 | tr -d '\n')"
+  printf '%s%s -->\n' "${_MARKER_PREFIX}" "${encoded}"
+}
+
+run_self_test() {
+  local t fail=0 head prior env out
+  t="$(mktemp -d)"
+  trap 'rm -rf "${t:-}"' RETURN
+  _RUN_DIR="${t}/run"
+  mkdir -p "${_RUN_DIR}"
+  ok() { echo "PASS $1"; }
+  no() { echo "FAIL $1" >&2; fail=1; }
+  head="$(printf 'a%.0s' {1..40})"
+  prior="$(printf 'b%.0s' {1..40})"
+
+  # marker: the head CodeRabbit reviewed through, only when it completed, and
+  # never any finding text (the findings are in the review ledger).
+  jq -n --arg sha "${prior}" '{head_sha: $sha, action: "comment",
+    producers: {adapters: [{id: "coderabbit", status: "ok"}]},
+    findings: [
+      {severity: "medium", dimension: "coderabbit", category: "edge-case", file: "a.ts", line: 10, description: "Guard the empty list.", remediation: "if (!x) return;"},
+      {severity: "low", dimension: "coderabbit", category: "naming-convention", file: "b.ts", line: "4", description: "Rename the helper."},
+      {severity: "high", dimension: "correctness, coderabbit", category: "logic-error", file: "c.ts", line: 3, description: "Merged into a reviewer finding."},
+      {severity: "high", dimension: "correctness", category: "logic-error", file: "d.ts", line: 3, description: "Reviewer finding."}]}' > "${t}/result.json"
+  out="$(marker "${t}/result.json")"
+  if [[ "${out}" =~ ^'<!-- coderabbit-memory-v1:'[A-Za-z0-9+/=]+' -->'$ ]] \
+     && printf '%s' "${out}" | sed -E 's/^<!-- coderabbit-memory-v1:(.*) -->$/\1/' | base64 --decode \
+        | jq -e --arg sha "${prior}" '.head_sha == $sha and .findings == []' >/dev/null; then
+    ok "marker records the checkpoint and no findings"
+  else
+    no "marker records the checkpoint and no findings"
+  fi
+  jq '.findings += [{severity: "low", dimension: "coderabbit", category: "coderabbit", file: "e.ts", description: "The relay left this out."}]' \
+    "${t}/result.json" > "${t}/result-unrelayed.json"
+  [[ -z "$(marker "${t}/result-unrelayed.json")" ]] && ok "no marker when a CodeRabbit finding is outside the ledger" \
+    || no "no marker when a CodeRabbit finding is outside the ledger"
+  jq '.producers.adapters[0].status = "error"' "${t}/result.json" > "${t}/result-err.json"
+  [[ -z "$(marker "${t}/result-err.json")" ]] && ok "no marker when CodeRabbit did not complete" \
+    || no "no marker when CodeRabbit did not complete"
+
+  # capture: verified provenance, exactly one marker in the current section,
+  # and the head the runner says the prior review evaluated.
+  # As the runner posts it: its own markers first, then this one.
+  v2='<!-- fullsend:review-findings-v2:e30= -->'
+  printf '<!-- fullsend:review-agent -->\n%s\n%s\nbody\n<!-- sticky:history-start -->\n%s\n%s\n' "${v2}" "${out}" "${v2}" "${out}" > "${t}/prior.md"
+  PRIOR_REVIEW_FILE="${t}/prior.md" PRIOR_REVIEW_PROVENANCE=bot-verified PRIOR_REVIEW_SHA="${prior}" capture >/dev/null
+  [[ "$(prior_sha)" == "${prior}" ]] && ok "capture reads the current section's marker" || no "capture reads the current section's marker"
+  PRIOR_REVIEW_FILE="${t}/prior.md" PRIOR_REVIEW_PROVENANCE=none PRIOR_REVIEW_SHA="${prior}" capture >/dev/null
+  [[ -z "$(prior_sha)" ]] && ok "capture ignores an unverified review" || no "capture ignores an unverified review"
+  PRIOR_REVIEW_FILE="${t}/prior.md" PRIOR_REVIEW_PROVENANCE=bot-verified PRIOR_REVIEW_SHA="${head}" capture >/dev/null
+  [[ -z "$(prior_sha)" ]] && ok "capture ignores a marker for another head" || no "capture ignores a marker for another head"
+  printf '%s\n%s\nbody\n%s\n' "${v2}" "${out}" "${out}" > "${t}/two.md"
+  PRIOR_REVIEW_FILE="${t}/two.md" PRIOR_REVIEW_PROVENANCE=bot-verified PRIOR_REVIEW_SHA="${prior}" capture >/dev/null
+  [[ "$(prior_sha)" == "${prior}" ]] && ok "capture reads only the line after the runner's marker" \
+    || no "capture reads only the line after the runner's marker"
+  printf 'Review\n%s\nbody\n' "${out}" > "${t}/loose.md"
+  PRIOR_REVIEW_FILE="${t}/loose.md" PRIOR_REVIEW_PROVENANCE=bot-verified PRIOR_REVIEW_SHA="${prior}" capture >/dev/null
+  [[ -z "$(prior_sha)" ]] && ok "capture ignores a marker the runner's marker does not precede" \
+    || no "capture ignores a marker the runner's marker does not precede"
+  printf '%s\n%s%s -->\n' "${v2}" "${_MARKER_PREFIX}" "$(jq -cn --arg sha "${prior}" '{version: 1, head_sha: $sha, findings: [{severity: "low", file: "../x", description: "Path escapes the repo."}]}' | base64 | tr -d '\n')" > "${t}/bad.md"
+  PRIOR_REVIEW_FILE="${t}/bad.md" PRIOR_REVIEW_PROVENANCE=bot-verified PRIOR_REVIEW_SHA="${prior}" capture >/dev/null 2>&1
+  [[ -z "$(prior_sha)" ]] && ok "capture rejects an invalid payload" || no "capture rejects an invalid payload"
+
+  # scope never adds or removes a finding; it records how the run was scoped.
+  PRIOR_REVIEW_FILE="${t}/prior.md" PRIOR_REVIEW_PROVENANCE=bot-verified PRIOR_REVIEW_SHA="${prior}" capture >/dev/null
+  printf '%s' '{"id":"coderabbit","dimension":"coderabbit","kind":"cli-adapter","output":"findings","status":"ok","review":{"outcome":"reused-prior-review"},"findings":[]}' > "${_RUN_DIR}/coderabbit.json"
+  PR_HEAD_SHA="${prior}" scope >/dev/null
+  jq -e '(.findings == []) and .review.memory.mode == "same-head"' \
+    "${_RUN_DIR}/coderabbit.json" >/dev/null && ok "same head adds nothing" || no "same head adds nothing"
+
+  # scope-base: only when this head adds commits to the captured head.
+  gh() { printf '%s' "${GH_STUB}"; }
+  GH_STUB='{"status":"ahead","files":[{"filename":"a.ts","status":"modified","patch":"@@ -3,0 +3,2 @@\n+x\n+y\n@@ -38,1 +40,1 @@\n-a\n+b"},{"filename":"b.ts","status":"modified","patch":"@@ -4,1 +4,1 @@\n-a\n+b"}]}'
+  [[ "$(REPO=o/r PR_HEAD_SHA="${head}" scope_base)" == "${prior}" ]] && ok "scope-base: a push that adds commits is scoped" \
+    || no "scope-base: a push that adds commits is scoped"
+  GH_STUB='{"status":"diverged","files":[]}'
+  [[ -z "$(REPO=o/r PR_HEAD_SHA="${head}" scope_base)" && ! -e "${_RUN_DIR}/coderabbit-changes.json" ]] \
+    && ok "scope-base: a rebase is a full review" || no "scope-base: a rebase is a full review"
+  [[ -z "$(REPO=o/r PR_HEAD_SHA="${prior}" scope_base)" ]] && ok "scope-base: none on the same head" \
+    || no "scope-base: none on the same head"
+  GH_STUB='{"status":"ahead","files":[{"filename":"a.ts","status":"modified","patch":"@@ -3,0 +3,2 @@\n+x\n+y\n@@ -38,1 +40,1 @@\n-a\n+b"},{"filename":"b.ts","status":"modified","patch":"@@ -4,1 +4,1 @@\n-a\n+b"}]}'
+  REPO=o/r PR_HEAD_SHA="${head}" scope_base >/dev/null
+
+  # scope, scoped review: this run's findings exactly as CodeRabbit reported them.
+  printf '%s' '{"id":"coderabbit","dimension":"coderabbit","kind":"cli-adapter","output":"findings","status":"ok","review":{"scope_base":"'"${prior}"'"},"findings":[
+    {"severity":"low","category":"coderabbit","file":"a.ts","line":"41","description":"On the change at 40.","actionable":true},
+    {"severity":"medium","category":"coderabbit","file":"b.ts","line":"4","description":"On the change at 4.","actionable":true}]}' > "${_RUN_DIR}/coderabbit.json"
+  PR_HEAD_SHA="${head}" scope >/dev/null
+  jq -e '([.findings[] | [.file, .line, .description]] == [
+            ["a.ts", "41", "On the change at 40."],
+            ["b.ts", "4", "On the change at 4."]])
+         and .review.memory.mode == "incremental"
+         and .review.memory.new_findings == 2' \
+    "${_RUN_DIR}/coderabbit.json" >/dev/null && ok "scoped review: every finding as reported, none added" \
+    || { no "scoped review: every finding as reported, none added"; jq . "${_RUN_DIR}/coderabbit.json" >&2; }
+
+  # A full review (not scoped to the prior head) is used as it is.
+  env='{"id":"coderabbit","dimension":"coderabbit","kind":"cli-adapter","output":"findings","status":"ok","review":{},"findings":[{"severity":"medium","category":"coderabbit","file":"z.ts","line":"1","description":"From a full review.","actionable":true}]}'
+  printf '%s' "${env}" > "${_RUN_DIR}/coderabbit.json"
+  PR_HEAD_SHA="${head}" scope >/dev/null
+  jq -e '(.findings | length == 1) and .review.memory.mode == "full"' "${_RUN_DIR}/coderabbit.json" >/dev/null \
+    && ok "a full review is used as it is" || no "a full review is used as it is"
+  printf '%s' '{"id":"coderabbit","status":"error","reason":"review-failed","findings":[]}' > "${_RUN_DIR}/coderabbit.json"
+  PR_HEAD_SHA="${prior}" scope >/dev/null
+  jq -e '.status == "error" and (.findings | length == 0)' "${_RUN_DIR}/coderabbit.json" >/dev/null \
+    && ok "a failed CodeRabbit run stays failed" || no "a failed CodeRabbit run stays failed"
+  unset -f gh
+
+  [[ "${fail}" -eq 0 ]] || return 1
+  echo "PASS CodeRabbit re-review checkpoint"
+}
+
+case "${1:-}" in
+  capture) capture ;;
+  scope-base) scope_base ;;
+  scope) scope ;;
+  marker) marker "${2:?result file}" ;;
+  --self-test) run_self_test ;;
+  *) echo "usage: $0 capture|scope-base|scope|marker <result.json>|--self-test" >&2; exit 2 ;;
+esac

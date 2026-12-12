@@ -278,7 +278,16 @@ run_producer() {
   fi
   rm -f "${work}/.coderabbit.yaml" "${work}/.coderabbit.yml" "${work}/.coderabbit.config.ts"
   if [[ -n "${scope_base:-}" ]]; then
-    range_args=(--base-commit "${scope_base}")
+    # --base-commit fails in CI with the API key ("An unexpected error
+    # occurred"), so name the scope base as a local branch and use --base,
+    # which reviews HEAD against its merge base with that branch.
+    if ! git -C "${work}" branch -f fullsend-cr-scope "${scope_base}" > "${err}" 2>&1; then
+      echo "CodeRabbit: scope base ${scope_base} is not in the checkout" >&2
+      rm -rf "${work}"
+      write_envelope "error" "checkout-failed"
+      return 0
+    fi
+    range_args=(--base fullsend-cr-scope)
   else
     range_args=(--base "${base_ref}")
   fi

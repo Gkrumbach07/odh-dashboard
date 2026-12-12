@@ -1,8 +1,9 @@
 import { ApplicationLauncher } from './appLauncher';
 
 class AppChrome {
-  visit() {
-    cy.visitWithLogin('/');
+  visit(featureFlags?: string[]) {
+    const query = featureFlags?.length ? `?devFeatureFlags=${featureFlags.join(',')}` : '';
+    cy.visitWithLogin(`/${query}`);
     this.wait();
   }
 
@@ -14,6 +15,18 @@ class AppChrome {
   shouldBeUnauthorized() {
     cy.findByTestId('unauthorized-error');
     return this;
+  }
+
+  findWorkingProjectSelector() {
+    return cy.findByTestId('working-project-selector');
+  }
+
+  findProjectSelectorDialog() {
+    return cy.findByRole('dialog', { name: 'Project selector' });
+  }
+
+  findCreateProjectButton() {
+    return this.findProjectSelectorDialog().findByTestId('create-project');
   }
 
   findNavToggle() {

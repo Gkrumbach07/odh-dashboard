@@ -22,7 +22,7 @@ skills:
       sub-agents/challenger.md: personas/challenger.md
       # Stock re-review reference plus one rule: an earlier finding the
       # orchestrator cannot settle stays open and never fails the review.
-      references/re-review.md: overrides/re-review.replay.md
+      references/re-review.md: overrides/re-review.md
       sub-agents/rating.md: personas/rating.md
       # Stock docs-currency with always: true, so re-reviews check stale docs
       # after code-only pushes too.

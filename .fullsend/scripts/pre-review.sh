@@ -38,6 +38,28 @@ _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _STOCK_DIR="${_SCRIPT_DIR}/stock"
 _STOCK_SCRIPT="${_STOCK_DIR}/pre-review.sh"
 
+# --- REPLAY SEED (FORK-ONLY test stub, never merge) -------------------------
+# On the first run of a replay PR, post the recorded upstream review body as
+# this app's review comment and skip the review, so the next push is a
+# re-review against that earlier review.
+if [[ $# -eq 0 && -f "${_SCRIPT_DIR}/../replay/seed.md" ]]; then
+  _rs_num="${PR_URL##*/}"
+  _rs_repo="${PR_URL#https://github.com/}"; _rs_repo="${_rs_repo%/pull/*}"
+  _rs_have="$(GH_TOKEN="${REVIEW_TOKEN:-}" gh api --paginate "repos/${_rs_repo}/issues/${_rs_num}/comments" \
+    --jq '[.[] | select(.user.type == "Bot") | select(.body | contains("fullsend:review-agent"))] | length' \
+    | awk '{s+=$1} END {print s+0}')"
+  if [[ "${_rs_have}" == "0" ]]; then
+    jq -n --rawfile b "${_SCRIPT_DIR}/../replay/seed.md" '{body: $b}' \
+      | GH_TOKEN="${REVIEW_TOKEN:-}" gh api -X POST "repos/${_rs_repo}/issues/${_rs_num}/comments" --input - >/dev/null
+    echo "replay seed: posted the recorded earlier review" >&2
+    if [[ -n "${FULLSEND_PRESCRIPT_OUTPUT:-}" ]]; then
+      printf 'skipped=true\nreason=replay-seed\n' >> "${FULLSEND_PRESCRIPT_OUTPUT}"
+    fi
+    exit 0
+  fi
+fi
+# --- end REPLAY SEED --------------------------------------------------------
+
 validate_dimension_registry() {
   "${_SCRIPT_DIR}/validate-dimensions.sh"
 }
@@ -298,7 +320,7 @@ write_adapter_failure_envelope() {
 }
 
 # Adapters are independent, so they run at once and the review waits only for
-# the slowest (CodeRabbit, up to 20 minutes). Each one's output is buffered and
+# the slowest (CodeRabbit, up to 20 minutes, or 30 when it retries a failure). Each one's output is buffered and
 # printed whole, in registry order. An adapter that exits non-zero, or exits
 # zero without writing its envelope, gets an `error` envelope in place of
 # whatever it left, so the review reports it as errored instead of missing.

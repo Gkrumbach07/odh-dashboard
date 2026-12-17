@@ -198,9 +198,12 @@ const OverviewTableRow: React.FC<OverviewTableRowProps> = ({
         <Td colSpan={overviewColumns.length}>
           <ExpandableRowContent>
             <ExpandedModelContent
+              modelId={row.id}
+              modelNamespace={row.namespace}
               subscriptions={row.subscriptions}
               policies={row.authPolicies}
               returnTo={RETURN_TO}
+              isExpanded={isExpanded}
             />
           </ExpandableRowContent>
         </Td>
